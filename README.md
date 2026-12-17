@@ -179,9 +179,13 @@ de echte hond.** Snelheden en ruis in de simulatie zijn schattingen.
 |---|---|---|---|---|---|
 | `hybrid` (gemma4:e2b, lokaal) | 5/5 | 21 s | 18, alle geldig | 1,0 s / 2,0 s | $0 |
 | `cv` | 5/5 | 22 s | geen | geen | $0 |
+| `vlm` (gemma4:e2b, lokaal) | 1/5 | 80 s | 208, alle geldig | 0,7 s / 1,1 s | $0 |
 
-In deze simulatie maakt het VLM dus geen meetbaar verschil. In 1 van de 5 arena's raakte een flank
-een doos, in beide modi.
+- In deze simulatie maakt het VLM in de hybride modus geen meetbaar verschil met `cv`.
+- Alleen het VLM werkt slecht. Het antwoord is altijd geldig, maar het model onthoudt niet waar het
+  al keek en loopt vaak heen en weer. Dit is een klein lokaal model: een groter model kan beter zijn.
+- In arena 4 raakte een flank een doos, in alle drie de modi.
+- Vijf pogingen per modus is weinig: kleine verschillen zeggen niets.
 
 ## Problemen
 
