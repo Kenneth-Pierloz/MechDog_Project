@@ -2,9 +2,11 @@
 and talk to it through the real bridge code."""
 import importlib.util
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,10 +34,13 @@ class FakeDog:
 
 
 class FakeSonar:
+    """Like the real sensor: asked again too soon, it returns an error value."""
     distance = 100
+    asked_at = 0.0
 
     def getDistance(self):
-        return self.distance
+        previous, self.asked_at = self.asked_at, time.monotonic()
+        return self.distance if self.asked_at - previous > 0.05 else 6142.3
 
     def setRGB(self, *_args):
         pass
@@ -113,11 +118,25 @@ def test_dog_does_not_start_towards_an_obstacle_but_can_back_away(dog):
     assert run("backward", 0.2).outcome == "done"
 
 
-def test_silent_sonar_counts_as_obstacle(dog):
-    dog.sonar.distance = 0
+@pytest.mark.parametrize("invalid", [0, 6142.3, 6553.5])
+def test_invalid_sonar_counts_as_obstacle(dog, invalid):
+    dog.sonar.distance = invalid
     status = run("forward", 2.0)
     assert status.outcome == "obstacle"
     assert status.sensors.distance_cm is None
+
+
+def test_sonar_that_falls_silent_stops_a_running_move(dog):
+    threading.Timer(0.3, setattr, (dog.sonar, "distance", 6553.5)).start()
+    status = run("forward", 2.0)
+    assert status.outcome == "obstacle"
+    assert status.moved_s < 1.2
+
+
+def test_one_invalid_reading_does_not_stop_a_move(dog):
+    threading.Timer(0.3, setattr, (dog.sonar, "distance", 6553.5)).start()
+    threading.Timer(0.45, setattr, (dog.sonar, "distance", 100)).start()
+    assert run("forward", 1.0).outcome == "done"
 
 
 def test_emergency_stop_breaks_off_a_running_move_and_stays_in_force(dog):
@@ -156,3 +175,26 @@ def test_silent_dog_gives_unknown_not_success(monkeypatch):
         monkeypatch.setattr(robot_bridge, "ROBOT_UDP_PORT", silent.getsockname()[1])
         monkeypatch.setattr(robot_bridge, "UDP_TIMEOUT_SECONDS", 0.2)
         assert run("forward", 0.2).status == "unknown"
+
+
+def test_wifi_keeps_trying_until_the_hotspot_answers(dog, monkeypatch):
+    class Wlan:
+        attempts = 0
+
+        def active(self, _on): pass
+        def disconnect(self): pass
+        def ifconfig(self): return ("10.0.0.2",)
+        def isconnected(self): return self.attempts >= 3
+
+        def connect(self, _ssid, _password):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OSError("Wifi Internal Error")
+
+    wlan = Wlan()
+    monkeypatch.setitem(sys.modules, "network",
+                        SimpleNamespace(WLAN=lambda _mode: wlan, STA_IF=0))
+    monkeypatch.setitem(sys.modules, "wifi_config", SimpleNamespace(SSID="x", PASSWORD="y"))
+    monkeypatch.setattr(time, "sleep_ms", lambda _ms: None, raising=False)
+    type(dog).poll.__globals__["connect_wifi"]()     # The module is not importable by name.
+    assert wlan.attempts == 3

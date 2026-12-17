@@ -13,8 +13,12 @@ import time
 UDP_PORT = 5005
 MAX_DURATION = 2.0       # Must match MAX_DURATION_S in models.py.
 SAFE_DISTANCE_CM = 15    # Hard reflex; independent of laptop, broker and VLM.
+# Measured on the real sensor: asked again within 20 ms, 60 % of the answers are the
+# error values 6142.3 or 6553.5. At 100 ms apart that is 10 %.
+MAX_RANGE_CM = 500
+SONAR_INTERVAL_MS = 100
+MAX_SILENCE_MS = 500     # No valid distance for this long counts as an obstacle.
 MAX_TILT_DEG = 50
-MAX_INVALID_READINGS = 3
 LOOP_MS = 20
 
 # (step length in mm, turn angle in degrees). A turn is a forward arc: the gait
@@ -33,6 +37,11 @@ BLUE = (0, 0, 255)
 YELLOW = (250, 200, 0)
 
 
+def too_close(distance):
+    """One short reading is enough; no valid distance counts as an obstacle."""
+    return distance is None or distance < SAFE_DISTANCE_CM
+
+
 class DogServer:
     def __init__(self, dog, sonar, buzzer, imu, sock):
         self.dog = dog
@@ -42,29 +51,42 @@ class DogServer:
         self.sock = sock
         self.sock.setblocking(False)
         self.motion = None      # (request id, address, start tick, duration ms, guarded)
-        self.invalid_readings = 0
+        self.distance = None    # Last valid distance in cm, and when it was measured.
+        self.distance_at = self.measured_at = time.ticks_ms()
         self.latched = False    # True after STOP: refuse movement until RESET.
 
     # --- Sensors -------------------------------------------------------------
 
     def read_distance(self):
         """Distance in cm, or None without a valid measurement."""
+        self.measured_at = time.ticks_ms()
         try:
             distance = self.sonar.getDistance()
         except OSError:
             return None
-        return distance if distance and distance > 0 else None
+        if not 0 < distance <= MAX_RANGE_CM:
+            return None
+        self.distance = distance
+        self.distance_at = self.measured_at
+        return distance
 
-    def median_distance(self):
+    def current_distance(self):
+        """The last valid distance, or None if that is too long ago."""
+        if time.ticks_diff(time.ticks_ms(), self.distance_at) > MAX_SILENCE_MS:
+            return None
+        return self.distance
+
+    def fresh_distance(self, count):
+        """Median of new readings. Takes time, so only while the dog stands still."""
         readings = []
-        for _ in range(5):
+        for _ in range(count + 4):
+            time.sleep_ms(SONAR_INTERVAL_MS)
             distance = self.read_distance()
             if distance is not None:
                 readings.append(distance)
-            time.sleep_ms(10)
-        if not readings:
-            return None
-        return sorted(readings)[len(readings) // 2]
+                if len(readings) == count:
+                    break
+        return sorted(readings)[len(readings) // 2] if readings else None
 
     def is_upright(self):
         try:
@@ -72,15 +94,6 @@ class DogServer:
             return abs(angles[0]) < MAX_TILT_DEG and abs(angles[1]) < MAX_TILT_DEG
         except (OSError, AttributeError, TypeError, IndexError):
             return None
-
-    def path_blocked(self):
-        """One short reading is enough to stop; repeated silence counts as blocked."""
-        distance = self.read_distance()
-        if distance is None:
-            self.invalid_readings += 1
-            return self.invalid_readings >= MAX_INVALID_READINGS
-        self.invalid_readings = 0
-        return distance < SAFE_DISTANCE_CM
 
     # --- Output --------------------------------------------------------------
 
@@ -92,7 +105,7 @@ class DogServer:
 
     def reply(self, request_id, address, ok, result, detail="", moved_ms=0):
         message = {"id": request_id, "ok": ok, "result": result, "detail": detail,
-                   "moved_s": moved_ms / 1000, "distance_cm": self.median_distance(),
+                   "moved_s": moved_ms / 1000, "distance_cm": self.current_distance(),
                    "upright": self.is_upright()}
         try:
             self.sock.sendto(json.dumps(message).encode(), address)
@@ -135,8 +148,7 @@ class DogServer:
             return
         step, angle = MOVEMENTS[name]
         guarded = step > 0
-        self.invalid_readings = 0
-        if guarded and self.path_blocked():
+        if guarded and too_close(self.fresh_distance(1)):
             self.set_light(RED)
             self.reply(request_id, address, True, "obstacle")
             return
@@ -152,6 +164,8 @@ class DogServer:
         elif name in MOVEMENTS:
             self.start_motion(request_id, address, name, argument)
         elif name == "SENSE":
+            if self.motion is None:
+                self.distance = self.fresh_distance(3)
             self.reply(request_id, address, True, "done")
         elif name == "RESET":
             self.latched = False
@@ -182,30 +196,35 @@ class DogServer:
                 self.handle(data.decode(), address)
             except UnicodeError:
                 print("Ignored unreadable packet")
+        if time.ticks_diff(time.ticks_ms(), self.measured_at) >= SONAR_INTERVAL_MS:
+            self.read_distance()
         if self.motion is None:
             return
         _, _, started, duration_ms, guarded = self.motion
-        if guarded and self.path_blocked():
+        if guarded and too_close(self.current_distance()):
             self.end_motion("obstacle")
         elif time.ticks_diff(time.ticks_ms(), started) >= duration_ms:
             self.end_motion("done")
 
 
 def connect_wifi():
+    """Keep trying: without a cable, a program that gave up can only be restarted by hand."""
     import network
     from wifi_config import SSID, PASSWORD
 
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
-    if not wlan.isconnected():
-        print("Connecting to", SSID)
-        wlan.connect(SSID, PASSWORD)
-        for _ in range(40):
+    while not wlan.isconnected():
+        print("Connecting to", SSID, "(hotspot on 2.4 GHz?)")
+        try:
+            wlan.disconnect()
+            wlan.connect(SSID, PASSWORD)
+        except OSError as error:
+            print("Wi-Fi:", error)
+        for _ in range(20):
             if wlan.isconnected():
                 break
             time.sleep_ms(500)
-    if not wlan.isconnected():
-        raise RuntimeError("Wi-Fi connection failed (hotspot on 2.4 GHz?)")
     print("Robot IP:", wlan.ifconfig()[0])
 
 
