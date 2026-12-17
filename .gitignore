@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+calibration.json
+runs/
+esp32/wifi_config.py
