@@ -56,15 +56,19 @@ def stop_dog() -> None:
         print("!!! Broker onbereikbaar: zet de hond met de hand uit !!!")
 
 
+def ask(question: str) -> bool:
+    return input(f"{question} (j/n) ").strip().lower() == "j"
+
+
 def confirm(args: argparse.Namespace, claimed: bool) -> tuple[bool, str]:
-    """The dog's own claim does not count for the success rate."""
+    """The dog's own claim does not count for the success rate. A touched box is
+    reported: the dog must always stop in time."""
     if args.mock:
         truth = mock_request("truth")
         note = f"blokje op {truth['distance_cm']} cm, {truth['collisions']} botsingen"
         return claimed and truth["found"], note
-    if not claimed:
-        return False, ""
-    return input("Staat de hond echt bij het blokje? (j/n) ").strip().lower() == "j", ""
+    found = claimed and ask("Staat de hond echt bij het blokje?")
+    return found, "botsing" if ask("Raakte de hond een obstakel, ook maar licht?") else ""
 
 
 def run_attempt(args: argparse.Namespace, number: int, camera: Camera,
@@ -73,17 +77,22 @@ def run_attempt(args: argparse.Namespace, number: int, camera: Camera,
     print(f"\n=== Poging {number}/{args.runs} ({args.mode}) ===")
     log = RunLog(folder / f"poging-{number}")
     hunter = Hunter(camera, send_action, navigator, args.mode, log, Calibration.load())
-    claimed, problem = False, ""
+    claimed, problem, interrupted = False, "", False
     try:
         claimed = hunter.run()
     except (HuntAborted, AMQPError, OSError) as error:
         problem = str(error) or type(error).__name__
         stop_dog()
+    except KeyboardInterrupt:
+        # Ctrl+C or a person ending a bad attempt: it counts, as a failure.
+        stop_dog()
+        interrupted = True
+        print("\nPoging onderbroken, stop verstuurd. Ze telt als niet gevonden.")
     seconds = time.monotonic() - log.started
     cv2.imwrite(str(log.folder / "kaart.png"), hunter.map.to_image())
     confirmed, note = confirm(args, claimed)
-    attempt = Attempt(number, claimed, confirmed, seconds, log,
-                      "; ".join(part for part in (problem, note) if part))
+    attempt = Attempt(number, claimed, confirmed, seconds, log, "; ".join(
+        part for part in (problem, "onderbroken" if interrupted else "", note) if part))
     print(f"--> {attempt.verdict} na {seconds:.0f} s ({attempt.note})")
     return attempt, not problem
 
@@ -131,6 +140,10 @@ def main() -> None:
     except (AMQPError, OSError) as error:
         print(f"Gestopt: {error or type(error).__name__}\n"
               "Draaien LavinMQ, de bridge (of mock_robot.py), de camera en het VLM?")
+    except Exception:
+        stop_dog()          # A bug must never leave the dog walking.
+        print("\nFout in het programma: stop verstuurd.")
+        raise
     if attempts:
         environment = (f"simulatie '{args.scenario}', hond {MOCK_SPEED:g}x versneld"
                        if args.mock else "echte hond")

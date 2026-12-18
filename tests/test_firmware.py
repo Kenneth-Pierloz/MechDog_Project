@@ -153,6 +153,15 @@ def test_approach_accepts_silence_but_not_a_short_echo(dog):
     assert run("forward", 0.3).outcome == "obstacle"
 
 
+def test_turn_may_rely_on_the_camera_but_not_on_a_short_echo(dog):
+    dog.sonar.distance = 6553.5
+    assert run("turn_left", 0.3).outcome == "obstacle"
+    assert robot_bridge.exchange("TURN_LEFT:0.30:90:C", 5).result == "done"
+    assert robot_bridge.exchange("BACK_LEFT:0.30:90:C", 5).result == "done"
+    dog.sonar.distance = 10
+    assert robot_bridge.exchange("TURN_LEFT:0.30:90:C", 5).result == "obstacle"
+
+
 def test_sonar_that_falls_silent_stops_a_running_move(dog):
     threading.Timer(0.3, setattr, (dog.sonar, "distance", 6553.5)).start()
     status = run("forward", 2.0)

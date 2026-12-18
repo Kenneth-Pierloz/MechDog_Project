@@ -22,6 +22,7 @@ VALID = ('{"observation": "Een rode doos", "target": "not_visible", '
     {"action": "forward", "duration_s": 10},
     {"action": "sense", "duration_s": 1},
     {"action": "forward", "duration_s": 1, "turn_deg": 20},
+    {"action": "back_left", "duration_s": 1, "camera_clear": True},
 ])
 def test_unsafe_action_is_rejected(action):
     with pytest.raises(ValidationError):

@@ -32,6 +32,8 @@ class RobotAction(BaseModel):
     duration_s: float | None = Field(default=None, ge=MIN_DURATION_S, le=MAX_DURATION_S)
     # A turn ends at this angle (measured by the gyro) or after duration_s.
     turn_deg: float | None = Field(default=None, ge=1, le=180)
+    # The camera saw free floor in front: a silent sonar may not stop this forward turn.
+    camera_clear: bool = False
 
     @property
     def is_move(self) -> bool:
@@ -45,6 +47,8 @@ class RobotAction(BaseModel):
             raise ValueError(f"{self.action} must not have a duration")
         if self.turn_deg is not None and self.action not in TURNS:
             raise ValueError(f"{self.action} must not have an angle")
+        if self.camera_clear and self.action not in ("turn_left", "turn_right"):
+            raise ValueError("Only a forward turn can rely on the camera")
         return self
 
 

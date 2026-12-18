@@ -1,7 +1,8 @@
 """MicroPython program for the MechDog (ESP32).
 
-Request:  "<id> <COMMAND>[:<seconds>[:<degrees>]]"    e.g. "a1b2c3d4 TURN_LEFT:2.00:35"
+Request:  "<id> <COMMAND>[:<seconds>[:<degrees>[:C]]]"    e.g. "a1b2c3d4 TURN_LEFT:2.00:35"
           A turn ends at the angle or at the time, whichever comes first.
+          C: the camera saw free floor, so a silent sonar does not stop the turn.
 Reply:    JSON with the same id, sent when the action has ENDED.
 
 The laptop repeats a request until it has the answer, because Wi-Fi loses packets.
@@ -199,7 +200,8 @@ class DogServer:
         if self.motion is not None:
             self.reply(request_id, address, False, "error", "busy")
             return
-        seconds_text, _, degrees_text = argument.partition(":")
+        seconds_text, _, rest = argument.partition(":")
+        degrees_text, _, flag = rest.partition(":")
         try:
             seconds = float(seconds_text)
             degrees = float(degrees_text or 0)
@@ -210,7 +212,7 @@ class DogServer:
             return
         step, angle = MOVEMENTS[name]
         guarded = step > 0
-        self.silence_allowed = name == "APPROACH"
+        self.silence_allowed = name == "APPROACH" or (name.startswith("TURN_") and flag == "C")
         if guarded and too_close(self.fresh_distance(1), self.silence_allowed):
             self.set_light(RED)
             self.reply(request_id, address, True, "obstacle")

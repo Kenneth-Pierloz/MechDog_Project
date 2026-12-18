@@ -285,6 +285,104 @@ def test_refused_step_is_not_taken_for_being_stuck(tmp_path, moved_s, stuck):
     assert hunter.is_stuck(look) is stuck
 
 
+def test_never_backward_twice_in_a_row_across_looks(tmp_path):
+    """The real dog backed into a box: three turns in a row without an echo all
+    started backward."""
+    sent = []
+
+    def send(action):
+        sent.append(action)
+        backward = action.action.startswith("back")
+        return RobotStatus(command_id="x", robot_id="test", status="acknowledged",
+                           outcome="done" if backward else "obstacle",
+                           moved_s=2.0 if backward else 0.0,
+                           turned_deg=20.0 if backward else None)
+
+    hunter = make_hunter(SimulatedDog(), tmp_path, send=send)
+    silent = Look(np.full((240, 320, 3), 180, np.uint8), None,
+                  SensorReading(distance_cm=None, upright=True))
+    for _ in range(3):
+        hunter.step("turn_left", silent)
+    moves = [action.action for action in sent]
+    assert all(not (a.startswith("back") and b.startswith("back"))
+               for a, b in zip(moves, moves[1:])), moves
+
+
+def test_camera_vouches_for_the_floor_only_when_it_looks_like_the_start(tmp_path):
+    sent = []
+
+    def send(action):
+        sent.append(action)
+        return RobotStatus(command_id="x", robot_id="test", status="acknowledged",
+                           outcome="done", moved_s=2.0, turned_deg=25.0)
+
+    hunter = make_hunter(SimulatedDog(), tmp_path, send=send)
+    floor = np.full((240, 320, 3), 180, np.uint8)
+    hunter.floor = vision.floor_colour(floor)
+    silent = SensorReading(distance_cm=None, upright=True)
+    hunter.step("turn_left", Look(floor, None, silent,
+                                  floor_free=hunter.sees_free_floor(floor, {})))
+    assert sent[0].camera_clear
+    green_box = np.full((240, 320, 3), (40, 200, 120), np.uint8)
+    hunter.last_backward = True
+    hunter.step("turn_left", Look(green_box, None, silent,
+                                  floor_free=hunter.sees_free_floor(green_box, {})))
+    assert not sent[-1].camera_clear
+
+
+def recording_hunter(tmp_path):
+    sent = []
+
+    def send(action):
+        sent.append(action)
+        return RobotStatus(command_id="x", robot_id="test", status="acknowledged",
+                           outcome="done", moved_s=min(action.duration_s, 0.8), turned_deg=8.0)
+
+    return make_hunter(SimulatedDog(), tmp_path, send=send), sent
+
+
+def test_no_backward_arc_into_a_box_the_map_knows(tmp_path):
+    """The real dog backed into the box it had just walked past."""
+    hunter, sent = recording_hunter(tmp_path)
+    hunter.map.looked({0.0: 30.0}, 30.0)            # A box 30 cm ahead...
+    hunter.map.heading += 180                        # ...is now right behind it.
+    close = Look(np.full((240, 320, 3), 180, np.uint8), None,
+                 SensorReading(distance_cm=20.0, upright=True))
+    hunter.step("turn_left", close)
+    assert all(not a.action.startswith("back") or a.duration_s <= 0.8 for a in sent)
+
+
+def test_forward_arc_needs_room_beside_the_beam(tmp_path):
+    hunter, sent = recording_hunter(tmp_path)
+    look = Look(np.full((240, 320, 3), 180, np.uint8), None,
+                SensorReading(distance_cm=60.0, upright=True), boxes={20.0: 25.0})
+    hunter.step("turn_left", look)
+    assert sent[0].action == "back_left"
+    hunter, sent = recording_hunter(tmp_path)
+    look = Look(look.frame, None, look.sensors, boxes={-20.0: 25.0})   # Other side: fine.
+    hunter.step("turn_left", look)
+    assert sent[0].action == "turn_left"
+
+
+def test_a_step_keeps_a_wide_margin(tmp_path):
+    hunter, sent = recording_hunter(tmp_path)
+    hunter.step("forward", Look(np.full((240, 320, 3), 180, np.uint8), None,
+                                SensorReading(distance_cm=38.0, upright=True)))
+    assert hunter.calibration.walk_cm_per_s * sent[0].duration_s <= 38.0 - hunter_module.STEP_MARGIN_CM + 0.5
+
+
+def test_the_dog_keeps_its_width_clear_of_a_box_corner(tmp_path):
+    """The sonar measured 46 cm past the corner of the box: the side of the dog hit it."""
+    hunter, sent = recording_hunter(tmp_path)
+    hunter.map.looked({8.0: 30.0}, None)              # Corner 4 cm beside the middle.
+    look = Look(np.full((240, 320, 3), 180, np.uint8), None,
+                SensorReading(distance_cm=46.0, upright=True))
+    assert hunter.make_safe("forward", look) != "forward"
+    hunter.map.hits.clear()
+    hunter.map.looked({40.0: 30.0}, None)             # Well beside the dog: walk on.
+    assert hunter.make_safe("forward", look) == "forward"
+
+
 def test_emergency_stop_ends_the_hunt(tmp_path):
     dog = SimulatedDog("open", speed=1e6)
     hunter = make_hunter(dog, tmp_path)
@@ -335,3 +433,45 @@ def test_report_counts_only_confirmed_finds(tmp_path):
     text = write_report(tmp_path, "cv", attempts, "test")
     assert "1/2 = 50%" in text
     assert "vals alarm" in text
+
+
+def test_the_search_never_turns_back_to_the_start(tmp_path):
+    """The block lies further into the arena: past the obstacle, not behind the dog."""
+    hunter, _ = recording_hunter(tmp_path)
+    look = Look(np.full((240, 320, 3), 180, np.uint8), None,
+                SensorReading(distance_cm=100.0, upright=True))
+    hunter.map.heading = 90.0 + 95.0                  # Facing far left already.
+    assert hunter.make_safe("turn_left", look) == "turn_right"
+    assert hunter.make_safe("turn_right", look) == "turn_right"
+    hunter.map.heading = 90.0
+    assert hunter.make_safe("turn_left", look) == "turn_left"
+
+
+def test_the_start_zone_is_no_goal(tmp_path):
+    hunter, _ = recording_hunter(tmp_path)
+    unseen = hunter.map._unseen_ahead()
+    assert not unseen[:7, :].any() and unseen[7:, :].all()
+
+
+def test_open_floor_without_echo_is_not_blocked(tmp_path):
+    """In an open room the sonar hears nothing: the camera decides, with short steps."""
+    hunter, _ = recording_hunter(tmp_path)
+    floor = np.full((240, 320, 3), 180, np.uint8)
+    silent = SensorReading(distance_cm=None, upright=True)
+    assert Look(floor, None, silent).blocked
+    free = Look(floor, None, silent, floor_free=True)
+    assert not free.blocked
+    assert hunter.make_safe("forward", free) == "approach"
+    assert "no echo" in hunter.situation(free) and "free" in hunter.situation(free)
+
+
+def test_stuck_check_survives_a_silent_sonar(tmp_path):
+    """Crashed on the real dog: free floor without an echo is not blocked any more."""
+    hunter, _ = recording_hunter(tmp_path)
+    floor = np.full((240, 320, 3), 180, np.uint8)
+    hunter.last_move, hunter.last_moved_s = "approach", 1.0
+    hunter.last_look = Look(floor, None, SensorReading(distance_cm=80.0, upright=True))
+    silent = Look(floor, None, SensorReading(distance_cm=None, upright=True), floor_free=True)
+    assert not hunter.is_stuck(silent)
+    hunter.last_look = silent
+    assert not hunter.is_stuck(Look(floor, None, SensorReading(distance_cm=80.0, upright=True)))

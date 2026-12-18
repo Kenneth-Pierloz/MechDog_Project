@@ -19,7 +19,8 @@ def to_udp_message(command: RobotCommand) -> str:
     if command.duration_s is None:
         return name
     angle = "" if command.turn_deg is None else f":{command.turn_deg:.0f}"
-    return f"{name}:{command.duration_s:.2f}{angle}"
+    clear = ":C" if command.camera_clear else ""
+    return f"{name}:{command.duration_s:.2f}{angle}{clear}"
 
 
 def exchange(message: str, timeout_s: float) -> DogReply:

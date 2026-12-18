@@ -28,6 +28,13 @@ BOX_MIN_VALUE = 80
 FLOOR_ROWS = 20
 FLOOR_HUE_MARGIN = 8
 FLOOR_SATURATION_MARGIN = 50
+CLEAR_FLOOR_CM = 50
+CLEAR_SATURATION_MARGIN = 60
+PALE = 100               # Below this saturation a colour counts as grey: the boxes are vivid.
+CLEAR_VALUE_MARGIN = 90       # Sunlight and shade on the same floor.
+CLEAR_FLOOR_SHARE = 0.9
+CLEAR_LINE_PX = 7              # Tile joints are thin lines: no obstacle.
+MAX_TARGET_SHARE = 0.25        # A blob this big is a tinted picture, not the block.
 BOX_MIN_PIXELS = 10          # Per image column.
 PROFILE_RAYS = 31
 
@@ -81,6 +88,8 @@ def is_target_like(x: int, y: int, w: int, h: int, area: int, frame: np.ndarray,
     distance = floor_distance(y + h, frame, calibration)
     if area < MIN_BLOB_AREA_PX or distance > MAX_FLOOR_CM:
         return False
+    if area > MAX_TARGET_SHARE * frame.shape[0] * frame.shape[1]:
+        return False        # The whole picture blue: the camera's colour went off.
     if y + h >= frame.shape[0] - 1:
         return True         # Runs out of the picture, so right in front of the dog.
     if not MIN_FILL <= area / (w * h) or not MIN_ASPECT <= h / w <= MAX_ASPECT:
@@ -129,15 +138,55 @@ def viewing_angle(offset: float) -> float:
     return -math.degrees(math.atan(offset * math.tan(math.radians(CAMERA_HFOV_DEG / 2))))
 
 
-def box_profile(frame: np.ndarray, calibration: Calibration) -> dict[float, float]:
-    """Per viewing angle the distance to a brightly coloured box, or infinity."""
+def floor_colour(frame: np.ndarray) -> np.ndarray:
+    """Median HSV of the bottom of the picture: the floor, if nothing stands right in front."""
+    hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (5, 5), 0), cv2.COLOR_BGR2HSV).astype(int)
+    floor = hsv[-FLOOR_ROWS:, frame.shape[1] // 4: 3 * frame.shape[1] // 4]
+    return np.median(floor.reshape(-1, 3), axis=0)
+
+
+def like_colour(hsv: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    hue_difference = np.abs(hsv[..., 0] - reference[0])
+    hue_difference = np.minimum(hue_difference, 180 - hue_difference)
+    # Pale colours: the hue is mostly noise; a grey floor looks bluish in the shade.
+    alike = (hue_difference < FLOOR_HUE_MARGIN) | (hsv[..., 1] < PALE) & (reference[1] < PALE)
+    alike &= np.abs(hsv[..., 1] - reference[1]) < CLEAR_SATURATION_MARGIN
+    return alike & (np.abs(hsv[..., 2] - reference[2]) < CLEAR_VALUE_MARGIN)
+
+
+def floor_clear(frame: np.ndarray, calibration: Calibration, floor: np.ndarray,
+                distance_cm: float = CLEAR_FLOOR_CM) -> bool:
+    """True if the camera sees nothing but floor up to this distance, over its whole width.
+    For when the sonar gets no echo. Anything that differs from the floor counts as an
+    obstacle, coloured or not. floor: floor_colour() of a picture known to show floor,
+    because a box right in front fills the bottom of the picture as well."""
+    if not like_colour(floor_colour(frame), floor):
+        return False
+    height = frame.shape[0]
+    hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (5, 5), 0), cv2.COLOR_BGR2HSV).astype(int)
+    top = next((row for row in range(height) if floor_distance(row, frame, calibration)
+                <= distance_cm), height)
+    near = hsv[top:]
+    if near.size == 0:
+        return False
+    unlike = (~like_colour(near, floor)).astype(np.uint8)
+    kernel = np.ones((CLEAR_LINE_PX, CLEAR_LINE_PX), np.uint8)
+    unlike = cv2.morphologyEx(unlike, cv2.MORPH_OPEN, kernel)
+    return 1 - float(unlike.mean()) >= CLEAR_FLOOR_SHARE
+
+
+def box_profile(frame: np.ndarray, calibration: Calibration,
+                floor: np.ndarray | None = None) -> dict[float, float]:
+    """Per viewing angle the distance to a brightly coloured box, or infinity.
+
+    Coloured light makes the floor itself look coloured, so a box must differ from the
+    floor: another hue, or much more saturated. floor: floor_colour() of a picture known
+    to show floor. Without it the bottom of this picture counts as floor, which fails
+    when a box stands right in front of the dog.
+    """
     blurred = cv2.GaussianBlur(frame, (5, 5), 0)
     hue, saturation, value = cv2.split(cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV))
-    # Coloured light makes the floor itself look coloured. The bottom of the picture is
-    # floor, so a box must differ from that: another hue, or much more saturated.
-    height, width = frame.shape[:2]
-    floor = (slice(height - FLOOR_ROWS, height), slice(width // 4, 3 * width // 4))
-    floor_hue, floor_saturation = np.median(hue[floor]), np.median(saturation[floor])
+    floor_hue, floor_saturation = (floor if floor is not None else floor_colour(frame))[:2]
     hue_difference = np.abs(hue.astype(int) - int(floor_hue))
     hue_difference = np.minimum(hue_difference, 180 - hue_difference)
     unlike_floor = ((hue_difference >= FLOOR_HUE_MARGIN)

@@ -18,6 +18,11 @@ CELL_CM = 10
 VIEW_RANGE_CM = 170.0        # Furthest at which the real ball was recognised.
 SONAR_HALF_ANGLE_DEG = 12
 WALL_MARGIN_CM = 15.0        # An echo this close to the edge is the arena wall.
+SWING_CM = 6.0               # How far the head swings out in one forward arc.
+RECENT_LOOKS = 6             # Older echoes drift away with the dead reckoning.
+FORWARD_DEG = 90.0           # The start heading: into the arena, where the block lies.
+MAX_FROM_FORWARD_DEG = 100.0 # Until past the start zone, never turn further back than this.
+START_ZONE_CM = 70.0         # From the start edge: seen from the start, the block is not here.
 CLOSE_COST = 6.0             # Extra cost of a cell right next to an obstacle or the edge.
 TURN_COST_PER_DEG = 0.06
 LOOK_AHEAD_CELLS = 3
@@ -38,6 +43,10 @@ class SearchMap:
         self.size = round(ARENA_CM / CELL_CM)
         self.grid = np.full((self.size, self.size), UNKNOWN, np.uint8)
         self.path = [(self.x, self.y)]
+        # Every echo and box, also the ones taken for the arena wall: a big box can look
+        # like a wall, and the back of the dog must avoid both. See behind_clear().
+        self.hits: list[tuple[int, tuple[float, float]]] = []     # (look number, point)
+        self.looks = 0
 
     # --- Updating ------------------------------------------------------------
 
@@ -64,6 +73,7 @@ class SearchMap:
         that direction, infinite if there is none. The ultrasonic distance is more
         accurate and replaces the camera estimate inside its beam.
         """
+        self.looks += 1
         ranges = dict(boxes)
         if distance_cm is not None:
             beam = [angle for angle in boxes if abs(angle) <= SONAR_HALF_ANGLE_DEG]
@@ -78,6 +88,7 @@ class SearchMap:
         for step in np.arange(0.0, min(distance_cm, VIEW_RANGE_CM), CELL_CM / 2):
             self._mark(self._cell(*self.point(angle, step)), SEEN)
         if distance_cm < VIEW_RANGE_CM:
+            self.hits.append((self.looks, self.point(angle, distance_cm)))
             x, y = self.point(angle, distance_cm + CELL_CM / 2)
             if all(WALL_MARGIN_CM < value < ARENA_CM - WALL_MARGIN_CM for value in (x, y)):
                 self._mark(self._cell(x, y), OBSTACLE)
@@ -90,11 +101,11 @@ class SearchMap:
 
     def move_to_unseen(self) -> str:
         """First move towards the best combination of much unseen area and little effort."""
-        unseen = (self.grid == UNKNOWN).astype(np.float32)
+        unseen = self._unseen_ahead()
         if unseen.sum() < 0.05 * unseen.size:
             # Everything seen without result: drift or a missed block. Start over.
             self.grid[self.grid == SEEN] = UNKNOWN
-            unseen = (self.grid == UNKNOWN).astype(np.float32)
+            unseen = self._unseen_ahead()
         gain = cv2.boxFilter(unseen, -1, (5, 5), normalize=False, borderType=cv2.BORDER_CONSTANT)
         costs, previous = self._travel_costs()
         score = np.where(unseen > 0, gain / (costs + 3.0), 0.0)
@@ -116,6 +127,67 @@ class SearchMap:
         dog_row, dog_column = self._dog_cell()
         nearest = min(cells, key=lambda cell: math.dist(cell, (dog_row, dog_column)))
         return "right" if self._angle_to(nearest) > 0 else "left"
+
+    def behind_clear(self, room_cm: float) -> bool:
+        """No known obstacle behind the dog within this distance. The back has no sensor:
+        only boxes seen earlier warn it."""
+        for angle in range(150, 211, 10):
+            for distance in np.arange(CELL_CM / 2, room_cm + 0.1, CELL_CM / 2):
+                cell = self._cell(*self.point(angle, distance))
+                if self._inside(cell) and self.grid[cell] == OBSTACLE:
+                    return False
+        for _, (x, y) in self.hits:
+            distance = math.dist((x, y), (self.x, self.y))
+            behind = abs((self.angle_to_point((x, y)) + 180) % 360 - 180) >= 150
+            if distance <= room_cm + CELL_CM / 2 and behind:
+                return False
+        return True
+
+    def _unseen_ahead(self) -> np.ndarray:
+        """Unseen cells, but not in the start zone: the block lies further into the arena,
+        behind the obstacle, so the search goes forwards, past the obstacle."""
+        unseen = (self.grid == UNKNOWN).astype(np.float32)
+        unseen[:int(START_ZONE_CM // CELL_CM), :] = 0
+        return unseen
+
+    def off_forward(self, heading: float | None = None) -> float:
+        """Degrees between a heading (default: the dog's) and the start heading."""
+        heading = self.heading if heading is None else heading
+        return abs((heading - FORWARD_DEG + 180) % 360 - 180)
+
+    def in_start_zone(self) -> bool:
+        return self.y <= START_ZONE_CM
+
+    def keeps_forward(self, move: str, degrees: float) -> bool:
+        """False if this turn, in the start zone, takes the dog too far from forwards.
+        Past it, the dog may look anywhere: it may have walked past the block."""
+        if not self.in_start_zone():
+            return True
+        new = self.heading + (degrees if move.endswith("left") else -degrees)
+        return (self.off_forward(new) <= MAX_FROM_FORWARD_DEG
+                or self.off_forward(new) < self.off_forward())
+
+    def free_ahead(self, half_width_cm: float, side: str | None = None) -> float:
+        """Distance the dog can walk straight on, with its own width: the nearest echo or
+        box point in the strip in front of it. The sonar only sees a narrow beam in the
+        middle, and the camera only 15 degrees to each side, so a box corner beside the
+        beam comes from earlier looks. side: widen the strip to that side only, for the
+        head that swings out in a forward arc, by SWING_CM."""
+        nearest = math.inf
+        for seen, point in self.hits:
+            if seen <= self.looks - RECENT_LOOKS:
+                continue
+            distance = math.dist(point, (self.x, self.y))
+            angle = math.radians(self.angle_to_point(point))
+            ahead, lateral = distance * math.cos(angle), distance * math.sin(angle)
+            low, high = -half_width_cm, half_width_cm
+            if side == "left":
+                high += SWING_CM
+            elif side == "right":
+                low -= SWING_CM
+            if ahead > 0 and low <= lateral <= high:
+                nearest = min(nearest, ahead)
+        return nearest
 
     def unseen_share(self, direction: str) -> float:
         """Share of the arena in a direction that has not been looked at yet."""
