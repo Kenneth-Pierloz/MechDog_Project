@@ -1,7 +1,11 @@
 """MicroPython program for the MechDog (ESP32).
 
-Request:  "<id> <COMMAND>[:<seconds>]"    e.g. "a1b2c3d4 FORWARD:0.50"
+Request:  "<id> <COMMAND>[:<seconds>[:<degrees>]]"    e.g. "a1b2c3d4 TURN_LEFT:2.00:35"
+          A turn ends at the angle or at the time, whichever comes first.
 Reply:    JSON with the same id, sent when the action has ENDED.
+
+The laptop repeats a request until it has the answer, because Wi-Fi loses packets.
+A known id is therefore never executed again: the dog only repeats its answer.
 
 The loop never sleeps during a movement. That is what makes the obstacle reflex
 and the emergency stop work while the dog walks.
@@ -20,14 +24,22 @@ SONAR_INTERVAL_MS = 100
 MAX_SILENCE_MS = 500     # No valid distance for this long counts as an obstacle.
 MAX_TILT_DEG = 50
 LOOP_MS = 20
+REMEMBERED_ANSWERS = 16
 
-# (step length in mm, turn angle in degrees). A turn is a forward arc: the gait
-# needs a step length, so the obstacle reflex guards turns as well.
+# (step length in mm, turn angle in degrees). The gait needs a step length, so a turn is
+# an arc, forward or backward. The obstacle reflex guards the forward ones as well.
+# Measured: about 10 to 13 degrees/s at best, whatever the step length.
 MOVEMENTS = {
     "FORWARD": (40, 0),
     "BACKWARD": (-40, 0),
-    "TURN_LEFT": (50, 20),
-    "TURN_RIGHT": (50, -20),
+    # Forward while the camera sees the target straight ahead on the floor, so with nothing
+    # in between. Only then may the sonar be silent: an open room gives no echo at all.
+    # A real echo within SAFE_DISTANCE_CM still stops it at once.
+    "APPROACH": (40, 0),
+    "TURN_LEFT": (30, 30),
+    "TURN_RIGHT": (30, -30),
+    "BACK_LEFT": (-40, 30),      # The nose turns left while walking backward.
+    "BACK_RIGHT": (-40, -30),
 }
 
 OFF = (0, 0, 0)
@@ -37,9 +49,12 @@ BLUE = (0, 0, 255)
 YELLOW = (250, 200, 0)
 
 
-def too_close(distance):
-    """One short reading is enough; no valid distance counts as an obstacle."""
-    return distance is None or distance < SAFE_DISTANCE_CM
+def too_close(distance, silence_allowed=False):
+    """One short reading is enough; no valid distance counts as an obstacle as well,
+    except during APPROACH."""
+    if distance is None:
+        return not silence_allowed
+    return distance < SAFE_DISTANCE_CM
 
 
 class DogServer:
@@ -50,9 +65,14 @@ class DogServer:
         self.imu = imu
         self.sock = sock
         self.sock.setblocking(False)
-        self.motion = None      # (request id, address, start tick, duration ms, guarded)
+        self.motion = None      # (request id, address, start tick, duration ms, guarded, degrees)
+        self.silence_allowed = False
+        self.yaw = 0.0          # Degrees turned since the start of the motion; left is positive.
+        self.yaw_at = time.ticks_ms()
+        self.gyro_bias = self.measure_gyro_bias()
         self.distance = None    # Last valid distance in cm, and when it was measured.
         self.distance_at = self.measured_at = time.ticks_ms()
+        self.answers = []       # The last (request id, answer) pairs.
         self.latched = False    # True after STOP: refuse movement until RESET.
 
     # --- Sensors -------------------------------------------------------------
@@ -88,6 +108,30 @@ class DogServer:
                     break
         return sorted(readings)[len(readings) // 2] if readings else None
 
+    def read_gyro(self):
+        """Turning speed in degrees per second, left positive, or None."""
+        try:
+            return self.imu.read_gyro_data()[2]
+        except (OSError, AttributeError, TypeError, IndexError):
+            return None
+
+    def measure_gyro_bias(self):
+        """What the gyro reads while the dog stands still."""
+        readings = []
+        for _ in range(50):
+            speed = self.read_gyro()
+            if speed is not None:
+                readings.append(speed)
+            time.sleep_ms(5)
+        return sum(readings) / len(readings) if readings else None
+
+    def track_yaw(self):
+        now = time.ticks_ms()
+        speed = self.read_gyro()
+        if speed is not None and self.gyro_bias is not None:
+            self.yaw += (speed - self.gyro_bias) * time.ticks_diff(now, self.yaw_at) / 1000
+        self.yaw_at = now
+
     def is_upright(self):
         try:
             angles = self.imu.read_angle()
@@ -103,14 +147,29 @@ class DogServer:
         except OSError:
             pass                # A failing LED must never block a stop.
 
-    def reply(self, request_id, address, ok, result, detail="", moved_ms=0):
+    def reply(self, request_id, address, ok, result, detail="", moved_ms=0, turned=None):
         message = {"id": request_id, "ok": ok, "result": result, "detail": detail,
                    "moved_s": moved_ms / 1000, "distance_cm": self.current_distance(),
-                   "upright": self.is_upright()}
+                   "upright": self.is_upright(), "turned_deg": turned}
+        answer = json.dumps(message).encode()
+        self.answers = self.answers[1 - REMEMBERED_ANSWERS:] + [(request_id, answer)]
+        self.send(answer, address)
+
+    def send(self, answer, address):
         try:
-            self.sock.sendto(json.dumps(message).encode(), address)
+            self.sock.sendto(answer, address)
         except OSError:
-            print("Reply lost:", message)
+            pass                # The laptop asks again.
+
+    def is_repeated(self, request_id, address):
+        """Deal with a request that was received before."""
+        if self.motion is not None and self.motion[0] == request_id:
+            return True         # Still walking; the answer follows at the end.
+        for known_id, answer in self.answers:
+            if known_id == request_id:
+                self.send(answer, address)
+                return True
+        return False
 
     # --- Commands ------------------------------------------------------------
 
@@ -119,11 +178,12 @@ class DogServer:
         self.dog.move(0, 0)
         if self.motion is None:
             return
-        request_id, address, started, _, _ = self.motion
+        request_id, address, started = self.motion[:3]
         self.motion = None
         moved_ms = time.ticks_diff(time.ticks_ms(), started)
         self.set_light(OFF if result == "done" else RED)
-        self.reply(request_id, address, True, result, moved_ms=moved_ms)
+        turned = None if self.gyro_bias is None else round(self.yaw, 1)
+        self.reply(request_id, address, True, result, moved_ms=moved_ms, turned=turned)
 
     def emergency_stop(self, request_id, address):
         self.latched = True
@@ -132,32 +192,39 @@ class DogServer:
         self.set_light(RED)
         self.reply(request_id, address, True, "stopped")
 
-    def start_motion(self, request_id, address, name, seconds_text):
+    def start_motion(self, request_id, address, name, argument):
         if self.latched:
             self.reply(request_id, address, True, "stopped", "latched; send RESET")
             return
         if self.motion is not None:
             self.reply(request_id, address, False, "error", "busy")
             return
+        seconds_text, _, degrees_text = argument.partition(":")
         try:
             seconds = float(seconds_text)
+            degrees = float(degrees_text or 0)
         except ValueError:
-            seconds = 0
+            seconds = degrees = 0
         if not 0.1 <= seconds <= MAX_DURATION:
             self.reply(request_id, address, False, "error", "invalid duration")
             return
         step, angle = MOVEMENTS[name]
         guarded = step > 0
-        if guarded and too_close(self.fresh_distance(1)):
+        self.silence_allowed = name == "APPROACH"
+        if guarded and too_close(self.fresh_distance(1), self.silence_allowed):
             self.set_light(RED)
             self.reply(request_id, address, True, "obstacle")
             return
         self.set_light(YELLOW)
-        self.motion = (request_id, address, time.ticks_ms(), int(seconds * 1000), guarded)
+        self.motion = (request_id, address, time.ticks_ms(), int(seconds * 1000), guarded,
+                       degrees)
+        self.yaw, self.yaw_at = 0.0, time.ticks_ms()
         self.dog.move(step, angle)
 
     def handle(self, text, address):
         request_id, _, command = text.strip().partition(" ")
+        if self.is_repeated(request_id, address):
+            return
         name, _, argument = command.partition(":")
         if name == "STOP":
             self.emergency_stop(request_id, address)
@@ -200,9 +267,12 @@ class DogServer:
             self.read_distance()
         if self.motion is None:
             return
-        _, _, started, duration_ms, guarded = self.motion
-        if guarded and too_close(self.current_distance()):
+        self.track_yaw()
+        _, _, started, duration_ms, guarded, degrees = self.motion
+        if guarded and too_close(self.current_distance(), self.silence_allowed):
             self.end_motion("obstacle")
+        elif degrees and abs(self.yaw) >= degrees:
+            self.end_motion("done")
         elif time.ticks_diff(time.ticks_ms(), started) >= duration_ms:
             self.end_motion("done")
 
@@ -214,6 +284,9 @@ def connect_wifi():
 
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
+    # Power saving switches the radio off between packets. On the real dog that lost
+    # about 1 in 5 packets, and every one of them could be the emergency stop.
+    wlan.config(pm=wlan.PM_NONE)
     while not wlan.isconnected():
         print("Connecting to", SSID, "(hotspot on 2.4 GHz?)")
         try:

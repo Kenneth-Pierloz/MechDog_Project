@@ -41,7 +41,8 @@ class MockRobot:
                 status.status, status.outcome = "failed", None
                 status.detail = "Simulated actuator failure"
                 return status
-            status.outcome, status.moved_s = self.dog.move(command.action, command.duration_s)
+            status.outcome, status.moved_s, status.turned_deg = self.dog.move(
+                command.action, command.duration_s, command.turn_deg)
             if self.mode == "timeout":
                 return None
         status.sensors = SensorReading(distance_cm=self.dog.distance(), upright=True)

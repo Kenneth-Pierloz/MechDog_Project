@@ -1,10 +1,14 @@
 """Vision, map and the complete hunt in the simulated arena (no broker, no model)."""
 import math
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 import pytest
 
 import hunter as hunter_module
+import vision
 from calibration import Calibration
 from hunter import EmergencyStopped, Hunter, Look, Mode
 from mock_robot import MockRobot
@@ -57,6 +61,30 @@ def frame_with_block(x: int, bottom: int, size: int = 20) -> np.ndarray:
 
 # --- Vision ------------------------------------------------------------------
 
+def test_camera_skips_pictures_from_before_the_stop(monkeypatch):
+    """Like the real camera: pictures wait in a queue of 4 before they are sent."""
+    state = {"moving": True}
+
+    class QueuedCapture:
+        def __init__(self, _source):
+            self.queue = [1] * 4
+
+        def read(self):
+            time.sleep(0.02)
+            self.queue.append(1 if state["moving"] else 0)
+            return True, np.full((2, 2, 3), self.queue.pop(0), np.uint8)
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(vision.cv2, "VideoCapture", QueuedCapture)
+    with vision.Camera("test", timeout_s=2) as camera:
+        assert camera.next_frame().max() == 1
+        state["moving"] = False
+        assert camera.next_frame().max() == 1       # Still an old picture.
+        assert camera.fresh_frame().max() == 0
+
+
 def test_find_target_reports_side_and_height():
     detection = find_target(frame_with_block(x=280, bottom=150), CALIBRATION)
     assert detection.offset == pytest.approx(0.75, abs=0.03)
@@ -70,10 +98,64 @@ def test_other_colours_are_no_target():
     assert any(math.isfinite(distance) for distance in box_profile(frame, CALIBRATION).values())
 
 
+def test_single_pictures_replace_the_stream_and_survive_an_error():
+    jpeg = vision.cv2.imencode(".jpg", np.full((240, 320, 3), 90, np.uint8))[1].tobytes()
+    answers = iter([jpeg, b"", b"broken"])
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = next(answers, jpeg)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with vision.Camera(f"http://127.0.0.1:{server.server_port}/capture", 10) as camera:
+            for _ in range(4):
+                assert camera.next_frame().shape == (240, 320, 3)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_blue_above_the_floor_is_no_target():
+    assert find_target(frame_with_block(x=160, bottom=25), CALIBRATION) is None
+
+
+@pytest.mark.parametrize(("width_px", "found"), [(8, True), (2, False), (60, False)])
+def test_blue_spot_counts_only_if_it_has_the_size_of_the_target(width_px, found):
+    """On the floor at about 1.8 m, where the target is 8 to 16 pixels wide."""
+    frame = np.full((240, 320, 3), 180, np.uint8)
+    down = math.degrees(math.atan(vision.CAMERA_HEIGHT_CM / 180)) - CALIBRATION.camera_tilt_deg
+    row = 120 + round(vision.focal_length(320) * math.tan(math.radians(down)))
+    frame[row - 8:row, 160:160 + width_px] = (200, 70, 20)
+    assert bool(find_target(frame, CALIBRATION)) is found
+
+
+def test_tilted_camera_still_measures_the_floor():
+    """A block at 30 cm sets the tilt; other distances must then be right as well."""
+    frame = np.zeros((240, 320, 3), np.uint8)
+    focal, tilt = vision.focal_length(320), 20.0
+
+    def row(distance_cm):
+        down = math.degrees(math.atan(vision.CAMERA_HEIGHT_CM / distance_cm))
+        return 120 + focal * math.tan(math.radians(down - tilt))
+
+    assert vision.tilt_for(row(30) / 240, 30, frame) == pytest.approx(tilt, abs=0.1)
+    tilted = Calibration(camera_tilt_deg=tilt)
+    assert vision.floor_distance(row(100), frame, tilted) == pytest.approx(100, abs=3)
+
+
 def test_found_needs_a_close_and_centred_block():
     assert is_found(find_target(frame_with_block(160, 235), CALIBRATION), CALIBRATION)
-    assert not is_found(find_target(frame_with_block(160, 160), CALIBRATION), CALIBRATION)
-    assert not is_found(find_target(frame_with_block(290, 235), CALIBRATION), CALIBRATION)
+    assert not is_found(find_target(frame_with_block(160, 130), CALIBRATION), CALIBRATION)
+    assert not is_found(find_target(frame_with_block(300, 235), CALIBRATION), CALIBRATION)
 
 
 # --- Map ---------------------------------------------------------------------
@@ -107,18 +189,100 @@ def test_vlm_cannot_walk_into_an_obstacle(tmp_path, distance_cm):
         hunter = make_hunter(SimulatedDog("obstacle"), tmp_path, FixedNavigator("forward"),
                              mode, send)
         assert hunter.run() is False
-    assert "backward" in sent
+    assert any(action.startswith("back_") for action in sent)
     assert "forward" not in sent
+    # Nothing guards the back, so never two arcs backward without trying forward.
+    moves = [action for action in sent if action != "sense"]
+    assert all(not (a == b and a.startswith("back_")) for a, b in zip(moves, moves[1:]))
 
 
-def test_turn_of_the_vlm_survives_the_safe_step_backward(tmp_path):
-    hunter = make_hunter(SimulatedDog(), tmp_path, FixedNavigator("turn_left"), Mode.VLM)
+@pytest.mark.parametrize(("boxes", "move"), [
+    ({}, "forward"),                # Free sight: ignore what the drifting map says.
+    ({0.0: 20.0}, "detour"),
+    ({14.0: 20.0}, "forward"),      # A box beside the line of sight.
+])
+def test_visible_block_is_approached_in_a_straight_line(tmp_path, boxes, move):
+    hunter = make_hunter(SimulatedDog(), tmp_path)
+    hunter.map.move_to_point = lambda _angle, _distance: "detour"
+    frame = frame_with_block(x=160, bottom=110, size=12)
+    look = Look(frame, find_target(frame, CALIBRATION),
+                SensorReading(distance_cm=150.0, upright=True), boxes)
+    assert hunter.choose(look) == move
+
+
+@pytest.mark.parametrize(("distance_cm", "boxes", "expected"), [
+    (None, {}, "approach"),         # No echo, but a free line of sight to the block.
+    (18.0, {}, "turn"),             # A real echo close by always wins.
+    (None, {0.0: 20.0}, "turn"),    # A box in the line of sight.
+])
+def test_silent_sonar_only_allows_walking_to_a_visible_block(tmp_path, distance_cm, boxes, expected):
+    hunter = make_hunter(SimulatedDog(), tmp_path)
+    frame = frame_with_block(x=160, bottom=110, size=12)
+    look = Look(frame, find_target(frame, CALIBRATION),
+                SensorReading(distance_cm=distance_cm, upright=True), boxes)
+    assert hunter.make_safe(hunter.choose(look), look).startswith(expected)
+    empty = Look(frame, None, look.sensors)
+    hunter.target_at = None
+    assert hunter.make_safe(hunter.choose(empty), empty) != "approach"
+
+
+@pytest.mark.parametrize(("distance_cm", "expected"), [
+    (100.0, ["turn_right", "back_right"]),
+    (None, ["back_right", "turn_right"]),       # No room in front: start backward.
+])
+def test_turn_alternates_until_the_gyro_says_enough(tmp_path, monkeypatch, distance_cm, expected):
+    sent = []
+
+    def send(action):
+        sent.append(action)
+        turned = -min(20, action.turn_deg)
+        return RobotStatus(command_id="x", robot_id="test", status="acknowledged",
+                           outcome="done", moved_s=2.0, turned_deg=turned)
+
+    monkeypatch.setattr(hunter_module, "TURN_STEP_DEG", 35)
+    hunter = make_hunter(SimulatedDog(), tmp_path, send=send)
     look = Look(np.zeros((240, 320, 3), np.uint8), None,
-                SensorReading(distance_cm=18.0, upright=True))
-    assert hunter.make_safe(hunter.choose(look), look) == "backward"
-    hunter.navigator = FixedNavigator("forward")    # Must not be asked again first.
-    hunter.last_move = "backward"
-    assert hunter.make_safe(hunter.choose(look), look) == "turn_left"
+                SensorReading(distance_cm=distance_cm, upright=True))
+    hunter.step("turn_right", look)
+    assert [action.action for action in sent] == expected
+    assert [action.turn_deg for action in sent] == [35, 15]
+    assert hunter.map.heading == pytest.approx(90 - 35)
+
+
+@pytest.mark.parametrize(("aim", "move", "expected"), [
+    (-12.0, "turn_right", 12),      # Towards the block: exactly that far.
+    (-12.0, "turn_left", 25),       # A detour: a full step.
+    (None, "turn_left", 25),
+    (0.5, "turn_left", 6),          # Never a turn of 0 degrees.
+])
+def test_turn_angle(tmp_path, monkeypatch, aim, move, expected):
+    monkeypatch.setattr(hunter_module, "TURN_STEP_DEG", 25)
+    hunter = make_hunter(SimulatedDog(), tmp_path)
+    hunter.aim = aim
+    assert hunter.turn_angle(move) == expected
+
+
+def test_dog_turns_back_to_where_it_last_saw_the_block(tmp_path):
+    hunter = make_hunter(SimulatedDog(), tmp_path)
+    sensors = SensorReading(distance_cm=150.0, upright=True)
+    seen = frame_with_block(x=290, bottom=100)
+    assert hunter.choose(Look(seen, find_target(seen, CALIBRATION), sensors)) == "turn_right"
+    hunter.map.moved("turn_right", 2.0, turned_deg=-40.0)       # Much too far.
+    empty = Look(np.full((240, 320, 3), 180, np.uint8), None, sensors)
+    assert hunter.choose(empty) == "turn_left"
+    assert hunter.turn_angle("turn_left") == pytest.approx(36, abs=3)   # It also walked.
+    hunter.map.moved("turn_left", 0.0, turned_deg=33.0)
+    hunter.choose(empty)
+    assert hunter.target_at is None     # It should be in view now: search again.
+
+
+@pytest.mark.parametrize(("moved_s", "stuck"), [(2.0, True), (0.0, False)])
+def test_refused_step_is_not_taken_for_being_stuck(tmp_path, moved_s, stuck):
+    hunter = make_hunter(SimulatedDog(), tmp_path)
+    look = Look(np.full((240, 320, 3), 180, np.uint8), None,
+                SensorReading(distance_cm=150.0, upright=True))
+    hunter.last_look, hunter.last_move, hunter.last_moved_s = look, "forward", moved_s
+    assert hunter.is_stuck(look) is stuck
 
 
 def test_emergency_stop_ends_the_hunt(tmp_path):

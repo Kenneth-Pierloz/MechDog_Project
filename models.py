@@ -10,9 +10,11 @@ MAX_DURATION_S = 2.0  # Must match MAX_DURATION in esp32/main.py.
 
 # There is deliberately no "stop" action: stopping has its own queue, so it never
 # waits behind a command that is still running.
-Action = Literal["forward", "backward", "turn_left", "turn_right",
-                 "sense", "reset", "signal_thinking", "signal_found"]
-MOVES = frozenset({"forward", "backward", "turn_left", "turn_right"})
+Action = Literal["forward", "approach", "backward", "turn_left", "turn_right",
+                 "back_left", "back_right", "sense", "reset", "signal_thinking", "signal_found"]
+TURNS = frozenset({"turn_left", "turn_right", "back_left", "back_right"})
+# approach = forward, but a silent sonar does not stop it (see esp32/main.py).
+MOVES = TURNS | {"forward", "approach", "backward"}
 
 
 def new_command_id() -> str:
@@ -28,6 +30,8 @@ def utc_now() -> datetime:
 class RobotAction(BaseModel):
     action: Action
     duration_s: float | None = Field(default=None, ge=MIN_DURATION_S, le=MAX_DURATION_S)
+    # A turn ends at this angle (measured by the gyro) or after duration_s.
+    turn_deg: float | None = Field(default=None, ge=1, le=180)
 
     @property
     def is_move(self) -> bool:
@@ -39,6 +43,8 @@ class RobotAction(BaseModel):
             raise ValueError("Movement requires a duration")
         if not self.is_move and self.duration_s is not None:
             raise ValueError(f"{self.action} must not have a duration")
+        if self.turn_deg is not None and self.action not in TURNS:
+            raise ValueError(f"{self.action} must not have an angle")
         return self
 
 
@@ -65,6 +71,8 @@ class DogReply(BaseModel):
     result: Literal["done", "obstacle", "stopped", "error"]
     detail: str = ""
     moved_s: float = Field(default=0.0, ge=0)
+    # Measured by the gyro; left is positive. None: not measured.
+    turned_deg: float | None = None
     distance_cm: float | None = None
     upright: bool | None = None
 
@@ -76,6 +84,7 @@ class RobotStatus(BaseModel):
     outcome: Literal["done", "obstacle", "stopped"] | None = None
     detail: str = ""
     moved_s: float = 0.0
+    turned_deg: float | None = None
     sensors: SensorReading = Field(default_factory=SensorReading)
     created_at: datetime = Field(default_factory=utc_now)
 

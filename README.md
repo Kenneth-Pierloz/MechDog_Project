@@ -95,7 +95,7 @@ Gebruik de [Hiwonder Python Editor](https://wiki.hiwonder.com/projects/MechDog/e
 
 ### 3. Instellen
 
-Zet in `.env` het `ROBOT_IP`, en `CAMERA_URL=http://<camera-ip>:81/stream`. Meet ook
+Zet in `.env` het `ROBOT_IP`, en `CAMERA_URL=http://<camera-ip>/capture`. Meet ook
 `CAMERA_HEIGHT_CM` (lens boven de vloer). Start de bridge en laat ze open:
 
 ```powershell
@@ -115,7 +115,7 @@ boven dozen staan. Leg het blokje recht voor de hond op 30 cm en druk `f`. Bewaa
 .\.venv\Scripts\python.exe calibration.py gait
 ```
 
-De hond stapt en draait drie keer. Jij meet centimeters en graden.
+De hond stapt en draait drie keer. Jij meet de centimeters, de hond meet zelf de graden.
 
 ### 5. Jagen
 
@@ -139,11 +139,14 @@ slaagpercentage. Beelden, log, kaart en `verslag.md` komen in `runs/`.
 
 | Laag | Wat |
 |---|---|
-| Hond (`esp32/main.py`) | Breekt elke voorwaartse beweging af onder 15 cm, **ook bochten**: een bocht is bij deze hond een boog vooruit. Geen geldige meting telt als obstakel. Een beweging duurt hooguit 2 s. |
+| Hond (`esp32/main.py`) | Breekt elke voorwaartse beweging af onder 15 cm, **ook bochten vooruit**. Geen geldige meting telt als obstakel. Eén uitzondering (`APPROACH`): ziet de camera het blokje recht vooruit op de vloer zonder iets ertussen, dan mag de sonar stil blijven. Een echte echo onder 15 cm stopt de hond ook dan. Een beweging duurt hooguit 2 s. |
 | Noodstop | Eigen queue en eigen thread. Breekt de beweging af, zet de hond in standaardhouding en blijft gelden tot een nieuwe `hunt.py`. Zonder werkende stop-thread weigert de bridge elke beweging. |
-| Laptop (`make_safe`) | Onder 22 cm stapt de hond eerst achteruit, wat het VLM ook zegt. |
+| Laptop (`make_safe`) | Onder 22 cm gaat de hond nooit vooruit, wat het VLM ook zegt: hij draait weg en begint die draai achteruit. |
 | VLM | Strikt schema (`VlmDecision`): alleen bestaande stappen, nooit een afstand of duur. Bij een ongeldig antwoord: één herkansing, daarna beslist de kaart. |
-| Onzekerheid | Zonder antwoord wordt een beweging nooit herhaald. De hond kijkt opnieuw. |
+| Slechte wifi | De bridge herhaalt een bericht elke 0,1 s tot het antwoord er is. De hond herkent het nummer en voert elke beweging hooguit één keer uit. Komt er na 5 s nog geen antwoord, dan geeft `hunt.py` geen nieuwe opdracht voor die stap, maar kijkt het opnieuw. |
+
+**Draaien.** Deze hond kan alleen draaien terwijl hij stapt, en haalt hooguit 10 tot 13° per seconde.
+Daarom wisselt hij bochten vooruit en achteruit af. De gyro meet de hoek en beëindigt de bocht.
 
 **Beperkingen.** Achteraan zit geen sensor: houd 20 cm vrij achter de hond. De ultrasone bundel is
 smal, dus een flank kan een doos raken. De hond merkt dan dat hij niet vooruitkomt en maakt zich los.
@@ -173,7 +176,8 @@ gemeten afstand, of de weg vrij is, hoeveel er per richting nog ongezien is, en 
 ### Resultaten in de simulatie
 
 Scenario `obstacle`, 5 pogingen per modus op dezelfde arena's, 17-12-2026. **Nog niet gemeten met
-de echte hond.** Snelheden en ruis in de simulatie zijn schattingen.
+de echte hond.** Snelheden en ruis in de simulatie waren toen nog
+schattingen: de echte hond draait bijna drie keer trager. Deze tabel moet dus opnieuw gemeten worden.
 
 | Modus | Gevonden | Gemiddelde duur | VLM-calls | Latentie (mediaan / max) | Kost |
 |---|---|---|---|---|---|

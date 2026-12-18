@@ -20,7 +20,7 @@ may be hidden behind one. The image comes from a camera 12 cm above the floor.
 
 Choose the next moves, executed in order. The dog looks again after every move.
 - forward: walk about 20 cm straight ahead
-- turn_left / turn_right: turn about 35 degrees while walking a short arc forward
+- turn_left / turn_right: turn about 25 degrees, almost on the spot
 
 Rules:
 - A sensor measures distance. Trust the given distance, not your own estimate.

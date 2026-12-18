@@ -1,6 +1,7 @@
 """Run the real esp32/main.py on the laptop, with fake hardware and real UDP,
 and talk to it through the real bridge code."""
 import importlib.util
+import random
 import socket
 import sys
 import threading
@@ -52,6 +53,12 @@ class FakeImu:
     def read_angle(self):
         return self.angles
 
+    speed = 0.0
+
+    def read_gyro_data(self):
+        """Like the real sensor: a small bias, left turns positive."""
+        return (0.1, 0.1, self.speed - 0.07)
+
 
 class FakeBuzzer:
     def playTone(self, *_args):
@@ -102,6 +109,14 @@ def test_move_ends_by_itself_and_reports_sensors(dog):
     assert not dog.dog.walking
 
 
+def test_turn_stops_at_the_angle_and_reports_it(dog):
+    dog.imu.speed = -100.0      # Turning right.
+    reply = robot_bridge.exchange("TURN_RIGHT:2.00:30", 5)
+    assert reply.result == "done"
+    assert reply.moved_s == pytest.approx(0.3, abs=0.1)
+    assert reply.turned_deg == pytest.approx(-30, abs=5)
+
+
 @pytest.mark.parametrize("action", ["forward", "turn_left", "turn_right"])
 def test_obstacle_interrupts_every_move_that_goes_forward(dog, action):
     threading.Timer(0.2, setattr, (dog.sonar, "distance", 10)).start()
@@ -126,11 +141,31 @@ def test_invalid_sonar_counts_as_obstacle(dog, invalid):
     assert status.sensors.distance_cm is None
 
 
+def test_approach_accepts_silence_but_not_a_short_echo(dog):
+    dog.sonar.distance = 6553.5
+    assert run("forward", 0.3).outcome == "obstacle"
+    assert run("approach", 0.8).outcome == "done"
+    threading.Timer(0.4, setattr, (dog.sonar, "distance", 10)).start()
+    status = run("approach", 2.0)
+    assert status.outcome == "obstacle"
+    assert status.moved_s < 1.2
+    assert run("approach", 0.3).outcome == "obstacle"
+    assert run("forward", 0.3).outcome == "obstacle"
+
+
 def test_sonar_that_falls_silent_stops_a_running_move(dog):
     threading.Timer(0.3, setattr, (dog.sonar, "distance", 6553.5)).start()
     status = run("forward", 2.0)
     assert status.outcome == "obstacle"
     assert status.moved_s < 1.2
+
+
+@pytest.mark.parametrize("action", ["back_left", "back_right"])
+def test_dog_can_turn_away_backward_from_an_obstacle(dog, action):
+    dog.sonar.distance = 10
+    status = run(action, 0.2)
+    assert status.outcome == "done"
+    assert dog.dog.moves[0][0] < 0
 
 
 def test_one_invalid_reading_does_not_stop_a_move(dog):
@@ -177,10 +212,57 @@ def test_silent_dog_gives_unknown_not_success(monkeypatch):
         assert run("forward", 0.2).status == "unknown"
 
 
+class LossySocket:
+    """Loses half of all packets, in both directions."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.random = random.Random(1)
+        self.lost = 0
+
+    def drops(self):
+        drop = self.random.random() < 0.5
+        self.lost += drop
+        return drop
+
+    def recvfrom(self, size):
+        packet = self.sock.recvfrom(size)
+        if self.drops():
+            raise OSError("lost")
+        return packet
+
+    def sendto(self, data, address):
+        if not self.drops():
+            self.sock.sendto(data, address)
+
+
+def test_lost_packets_never_repeat_or_skip_a_movement(dog):
+    dog.sock = LossySocket(dog.sock)
+    for _ in range(8):
+        assert run("forward", 0.2).outcome == "done"
+    assert dog.dog.moves.count((40, 0)) == 8
+    assert dog.sock.lost > 8
+
+
+def test_emergency_stop_gets_through_a_bad_connection(dog):
+    dog.sock = LossySocket(dog.sock)
+    walker = threading.Thread(target=run, args=("forward", 2.0))
+    walker.start()
+    time.sleep(0.8)
+    started = time.monotonic()
+    robot_bridge.stop()
+    assert time.monotonic() - started < 1.0
+    assert not dog.dog.walking and dog.latched
+    walker.join()
+
+
 def test_wifi_keeps_trying_until_the_hotspot_answers(dog, monkeypatch):
     class Wlan:
+        PM_NONE = 0
         attempts = 0
+        settings = {}
 
+        def config(self, **settings): self.settings.update(settings)
         def active(self, _on): pass
         def disconnect(self): pass
         def ifconfig(self): return ("10.0.0.2",)
@@ -198,3 +280,4 @@ def test_wifi_keeps_trying_until_the_hotspot_answers(dog, monkeypatch):
     monkeypatch.setattr(time, "sleep_ms", lambda _ms: None, raising=False)
     type(dog).poll.__globals__["connect_wifi"]()     # The module is not importable by name.
     assert wlan.attempts == 3
+    assert wlan.settings == {"pm": Wlan.PM_NONE}

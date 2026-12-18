@@ -12,11 +12,11 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from config import CAMERA_HFOV_DEG, MOCK_SPEED
+from config import CAMERA_HEIGHT_CM, CAMERA_HFOV_DEG, MOCK_SPEED
 
 ARENA_CM = 200.0
 DOG_RADIUS_CM = 10.0
-CAMERA_HEIGHT_CM = 12.0
+CAMERA_TILT_DEG = 8.7       # Measured on the real dog, like the two camera values in config.py.
 WALL_HEIGHT_CM = 25.0
 SAFE_DISTANCE_CM = 15.0     # Same reflex as in esp32/main.py.
 SONAR_HALF_ANGLE_DEG = 10
@@ -25,9 +25,11 @@ WIDTH, HEIGHT = 320, 240
 FOCAL_PX = (WIDTH / 2) / math.tan(math.radians(CAMERA_HFOV_DEG / 2))
 TICK_S = 0.05
 
-# cm/s and degrees/s. A turn is a forward arc, as on the real dog.
-GAIT = {"forward": (10.0, 0.0), "backward": (-10.0, 0.0),
-        "turn_left": (8.0, 30.0), "turn_right": (8.0, -30.0)}
+# cm/s and degrees/s. Turns are arcs, as on the real dog. The turning speeds were measured
+# on it (one test of 2 s each); the speed of the arcs and backward is a guess.
+GAIT = {"forward": (8.5, 2.0), "approach": (8.5, 2.0), "backward": (-5.0, 2.0),
+        "turn_left": (8.0, 13.0), "turn_right": (8.0, -10.5),
+        "back_left": (-5.0, 13.5), "back_right": (-5.0, -11.5)}
 
 SCENARIOS = ("open", "obstacle", "multi")
 
@@ -76,20 +78,22 @@ class SimulatedDog:
 
     # --- Movement ------------------------------------------------------------
 
-    def move(self, action: str, duration_s: float) -> tuple[str, float]:
-        """Walk in (accelerated) real time. Returns outcome and simulated seconds."""
+    def move(self, action: str, duration_s: float,
+             turn_deg: float | None = None) -> tuple[str, float, float]:
+        """Walk in (accelerated) real time. Returns outcome, simulated seconds and degrees."""
         speed, turn = GAIT[action]
         with self._lock:
             speed *= self._rng.gauss(1, 0.08)
             turn = turn * self._rng.gauss(1, 0.08) + self._rng.gauss(0, 2)
-        elapsed = 0.0
-        while elapsed < duration_s:
+        elapsed = turned = 0.0
+        while elapsed < duration_s and (turn_deg is None or abs(turned) < turn_deg):
             if self._stop.is_set():
-                return "stopped", elapsed
+                return "stopped", elapsed, turned
             if speed > 0 and self.distance() < SAFE_DISTANCE_CM:
-                return "obstacle", elapsed
+                return "obstacle", elapsed, turned
             with self._lock:
                 self.heading += turn * TICK_S
+                turned += turn * TICK_S
                 x = self.x + speed * TICK_S * math.cos(math.radians(self.heading))
                 y = self.y + speed * TICK_S * math.sin(math.radians(self.heading))
                 if self._is_free(x, y):
@@ -98,7 +102,7 @@ class SimulatedDog:
                     self.collisions += 1
             elapsed += TICK_S
             time.sleep(TICK_S / self.speed)
-        return "done", elapsed
+        return "done", elapsed, turned
 
     def stop(self) -> None:
         """Latched, like the real dog: no movement until release()."""
@@ -136,16 +140,15 @@ class SimulatedDog:
             surfaces += [(box_hit(origin, directions, box) * to_depth, box.height, box.color)
                          for box in [*self.obstacles, self.target]]
         image = np.full((HEIGHT, WIDTH, 3), 235, np.uint8)
-        image[HEIGHT // 2:] = (120, 130, 135)
+        image[max(image_row(0.0, 1.0), 0):] = (120, 130, 135)       # Floor below the horizon.
         for column in range(WIDTH):
             # Painter's algorithm: far surfaces first.
             for depth, height, color in sorted(
                     ((depths[column], h, c) for depths, h, c in surfaces), reverse=True):
                 if np.isfinite(depth):
-                    scale = FOCAL_PX / max(depth, 1.0)
-                    top = int(HEIGHT / 2 + (CAMERA_HEIGHT_CM - height) * scale)
-                    bottom = int(HEIGHT / 2 + CAMERA_HEIGHT_CM * scale)
-                    image[max(top, 0):min(bottom, HEIGHT), column] = color
+                    top = image_row(CAMERA_HEIGHT_CM - height, depth)
+                    bottom = image_row(CAMERA_HEIGHT_CM, depth)
+                    image[max(top, 0):max(min(bottom, HEIGHT), 0), column] = color
         noise = np.random.default_rng().normal(0, 5, image.shape)
         return cv2.GaussianBlur(np.clip(image + noise, 0, 255).astype(np.uint8), (3, 3), 0)
 
@@ -168,6 +171,11 @@ class SimulatedDog:
         directions = np.stack([np.cos(angles), np.sin(angles)], axis=1)
         directions[np.abs(directions) < 1e-9] = 1e-9
         return origin, directions
+
+
+def image_row(below_lens_cm: float, depth_cm: float) -> int:
+    down = math.atan2(below_lens_cm, max(depth_cm, 1.0)) - math.radians(CAMERA_TILT_DEG)
+    return int(HEIGHT / 2 + FOCAL_PX * math.tan(max(min(down, 1.4), -1.4)))
 
 
 def wall_hit(origin: np.ndarray, directions: np.ndarray) -> np.ndarray:

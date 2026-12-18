@@ -9,27 +9,34 @@ from config import ROBOT_ID, ROBOT_IP, ROBOT_UDP_PORT, UDP_TIMEOUT_SECONDS
 from models import DogReply, RobotCommand, RobotStatus, SensorReading
 from robot_consumer import RobotConsumer
 
-STOP_ATTEMPTS = 5
-STOP_REPLY_SECONDS = 0.3
+# Wi-Fi loses packets. Sending the same request again is safe, also for a movement:
+# the dog recognises the id, executes it once and only repeats its answer.
+RESEND_SECONDS = 0.1
 
 
 def to_udp_message(command: RobotCommand) -> str:
     name = command.action.upper()
-    return name if command.duration_s is None else f"{name}:{command.duration_s:.2f}"
+    if command.duration_s is None:
+        return name
+    angle = "" if command.turn_deg is None else f":{command.turn_deg:.0f}"
+    return f"{name}:{command.duration_s:.2f}{angle}"
 
 
 def exchange(message: str, timeout_s: float) -> DogReply:
-    """Send one UDP request and return the reply carrying the same id."""
+    """Repeat one UDP request until the reply with the same id arrives."""
     request_id = uuid4().hex[:8]
     deadline = time.monotonic() + timeout_s
+    next_send = 0.0
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         udp.connect((ROBOT_IP, ROBOT_UDP_PORT))  # The OS now drops other senders.
-        udp.send(f"{request_id} {message}".encode())
-        while (remaining := deadline - time.monotonic()) > 0:
-            udp.settimeout(remaining)
+        while (now := time.monotonic()) < deadline:
+            if now >= next_send:
+                udp.send(f"{request_id} {message}".encode())
+                next_send = now + RESEND_SECONDS
+            udp.settimeout(max(min(next_send, deadline) - now, 0.001))
             try:
                 reply = DogReply.model_validate_json(udp.recv(512))
-            except ValidationError:
+            except (TimeoutError, ValidationError):
                 continue
             if reply.id == request_id:
                 return reply
@@ -49,6 +56,7 @@ def execute(command: RobotCommand) -> RobotStatus:
         status.outcome = None if reply.result == "error" else reply.result
         status.detail = reply.detail
         status.moved_s = reply.moved_s
+        status.turned_deg = reply.turned_deg
         status.sensors = SensorReading(distance_cm=reply.distance_cm, upright=reply.upright)
     print(f"{to_udp_message(command):18} -> {status.status} {status.outcome or ''} "
           f"{status.sensors.distance_cm} cm {status.detail}")
@@ -56,15 +64,11 @@ def execute(command: RobotCommand) -> RobotStatus:
 
 
 def stop() -> None:
-    """Unlike a movement, a stop is safe to repeat until the dog confirms it."""
-    for _ in range(STOP_ATTEMPTS):
-        try:
-            exchange("STOP", STOP_REPLY_SECONDS)
-        except OSError:  # Includes TimeoutError.
-            continue
+    try:
+        exchange("STOP", UDP_TIMEOUT_SECONDS)
         print("Stop confirmed by the dog")
-        return
-    print("!!! STOP NOT CONFIRMED - switch the dog off by hand !!!")
+    except OSError:  # Includes TimeoutError.
+        print("!!! STOP NOT CONFIRMED - switch the dog off by hand !!!")
 
 
 def main() -> None:

@@ -21,11 +21,13 @@ COMMAND_MAX_AGE_SECONDS = float(os.getenv("COMMAND_MAX_AGE_SECONDS", "10"))
 
 # Camera
 CAMERA_URL = os.getenv("CAMERA_URL", "http://127.0.0.1:8081/stream")
-CAMERA_HFOV_DEG = float(os.getenv("CAMERA_HFOV_DEG", "62"))
+CAMERA_HFOV_DEG = float(os.getenv("CAMERA_HFOV_DEG", "30"))
 # Lens above the floor; used to estimate where a seen object stands.
-CAMERA_HEIGHT_CM = float(os.getenv("CAMERA_HEIGHT_CM", "12"))
+CAMERA_HEIGHT_CM = float(os.getenv("CAMERA_HEIGHT_CM", "9.5"))
 # Wait this long after a movement: the body must stop swaying before we look.
 SETTLE_SECONDS = float(os.getenv("SETTLE_SECONDS", "0.5"))
+# The real camera keeps 4 pictures in a queue, so the next 4 that arrive may be old.
+CAMERA_QUEUE = int(os.getenv("CAMERA_QUEUE", "4"))
 
 # VLM (any OpenAI-compatible endpoint)
 VLM_BASE_URL = os.getenv("VLM_BASE_URL", "http://127.0.0.1:11434/v1")
@@ -48,7 +50,7 @@ CLEARANCE_CM = float(os.getenv("CLEARANCE_CM", "22"))
 VLM_EVERY_EMPTY_LOOKS = int(os.getenv("VLM_EVERY_EMPTY_LOOKS", "3"))
 FORWARD_STEP_CM = float(os.getenv("FORWARD_STEP_CM", "20"))
 BACKWARD_STEP_CM = float(os.getenv("BACKWARD_STEP_CM", "12"))
-TURN_STEP_DEG = float(os.getenv("TURN_STEP_DEG", "35"))
+TURN_STEP_DEG = float(os.getenv("TURN_STEP_DEG", "25"))
 
 # MockRobot
 MOCK_HTTP_PORT = int(os.getenv("MOCK_HTTP_PORT", "8081"))

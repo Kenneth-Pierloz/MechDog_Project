@@ -12,9 +12,10 @@ import numpy as np
 
 from calibration import Calibration
 from config import ARENA_CM, START_FROM_EDGE_CM
+from models import TURNS
 
 CELL_CM = 10
-VIEW_RANGE_CM = 130.0        # Beyond this the small block is too small to detect.
+VIEW_RANGE_CM = 170.0        # Furthest at which the real ball was recognised.
 SONAR_HALF_ANGLE_DEG = 12
 WALL_MARGIN_CM = 15.0        # An echo this close to the edge is the arena wall.
 CLOSE_COST = 6.0             # Extra cost of a cell right next to an obstacle or the edge.
@@ -40,13 +41,18 @@ class SearchMap:
 
     # --- Updating ------------------------------------------------------------
 
-    def moved(self, action: str, seconds: float) -> None:
-        if action in ("turn_left", "turn_right"):
-            angle = self.calibration.turn_deg_per_s * seconds
-            self.heading += angle if action == "turn_left" else -angle
-        # Turns are forward arcs, so every action except backward moves ahead.
+    def moved(self, action: str, seconds: float, turned_deg: float | None = None) -> None:
+        """turned_deg is the angle measured by the gyro; without it, time x speed."""
+        if turned_deg is None:
+            turned_deg = 0.0
+            if action in TURNS:
+                turned_deg = self.calibration.turn_deg_per_s * seconds
+                if action.endswith("right"):
+                    turned_deg = -turned_deg
+        self.heading += turned_deg
+        # Turns are arcs, so they change the position as well.
         distance = self.calibration.walk_cm_per_s * seconds
-        x, y = self._point(0.0, -distance if action == "backward" else distance)
+        x, y = self.point(0.0, -distance if action.startswith("back") else distance)
         self.x = min(max(x, 0.0), ARENA_CM)
         self.y = min(max(y, 0.0), ARENA_CM)
         self.path.append((self.x, self.y))
@@ -70,9 +76,9 @@ class SearchMap:
     def _trace(self, angle: float, distance_cm: float) -> None:
         """Newest evidence wins: cells along the ray are free, the end is an obstacle."""
         for step in np.arange(0.0, min(distance_cm, VIEW_RANGE_CM), CELL_CM / 2):
-            self._mark(self._cell(*self._point(angle, step)), SEEN)
+            self._mark(self._cell(*self.point(angle, step)), SEEN)
         if distance_cm < VIEW_RANGE_CM:
-            x, y = self._point(angle, distance_cm + CELL_CM / 2)
+            x, y = self.point(angle, distance_cm + CELL_CM / 2)
             if all(WALL_MARGIN_CM < value < ARENA_CM - WALL_MARGIN_CM for value in (x, y)):
                 self._mark(self._cell(x, y), OBSTACLE)
 
@@ -97,7 +103,7 @@ class SearchMap:
 
     def move_to_point(self, angle: float, distance_cm: float) -> str:
         """First move towards a point seen from here, around known obstacles."""
-        row, column = self._cell(*self._point(angle, distance_cm))
+        row, column = self._cell(*self.point(angle, distance_cm))
         goal = (min(max(row, 0), self.size - 1), min(max(column, 0), self.size - 1))
         _, previous = self._travel_costs(goal)
         return self._first_move(goal, previous)
@@ -116,7 +122,7 @@ class SearchMap:
         cells = set()
         for offset in range(-30, 31, 5):
             for step in range(CELL_CM, int(VIEW_RANGE_CM), CELL_CM):
-                cell = self._cell(*self._point(DIRECTIONS[direction] + offset, step))
+                cell = self._cell(*self.point(DIRECTIONS[direction] + offset, step))
                 if self._inside(cell):
                     cells.add(cell)
         return float(np.mean([self.grid[cell] == UNKNOWN for cell in cells])) if cells else 0.0
@@ -167,13 +173,16 @@ class SearchMap:
 
     # --- Geometry ------------------------------------------------------------
 
-    def _point(self, angle: float, distance_cm: float) -> tuple[float, float]:
+    def point(self, angle: float, distance_cm: float) -> tuple[float, float]:
         direction = math.radians(self.heading + angle)
         return self.x + distance_cm * math.cos(direction), self.y + distance_cm * math.sin(direction)
 
     def _angle_to(self, cell: Cell) -> float:
-        dx = (cell[1] + 0.5) * CELL_CM - self.x
-        dy = (cell[0] + 0.5) * CELL_CM - self.y
+        return self.angle_to_point(((cell[1] + 0.5) * CELL_CM, (cell[0] + 0.5) * CELL_CM))
+
+    def angle_to_point(self, point: tuple[float, float]) -> float:
+        """Degrees to turn to face a point of the arena; left is positive."""
+        dx, dy = point[0] - self.x, point[1] - self.y
         return (math.degrees(math.atan2(dy, dx)) - self.heading + 180) % 360 - 180
 
     @staticmethod
