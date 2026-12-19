@@ -376,9 +376,10 @@ def test_the_dog_keeps_its_width_clear_of_a_box_corner(tmp_path):
     hunter, sent = recording_hunter(tmp_path)
     hunter.map.looked({8.0: 30.0}, None)              # Corner 4 cm beside the middle.
     look = Look(np.full((240, 320, 3), 180, np.uint8), None,
-                SensorReading(distance_cm=46.0, upright=True))
+                SensorReading(distance_cm=60.0, upright=True))
     assert hunter.make_safe("forward", look) != "forward"
     hunter.map.hits.clear()
+    hunter.detour = None                              # Another situation.
     hunter.map.looked({40.0: 30.0}, None)             # Well beside the dog: walk on.
     assert hunter.make_safe("forward", look) == "forward"
 
@@ -475,3 +476,63 @@ def test_stuck_check_survives_a_silent_sonar(tmp_path):
     assert not hunter.is_stuck(silent)
     hunter.last_look = silent
     assert not hunter.is_stuck(Look(floor, None, SensorReading(distance_cm=80.0, upright=True)))
+
+
+def test_passes_an_obstacle_on_one_side(tmp_path):
+    """The real dog swayed left and right in front of the same box for minutes."""
+    hunter, _ = recording_hunter(tmp_path)
+    frame = np.full((240, 320, 3), 180, np.uint8)
+    close = Look(frame, None, SensorReading(distance_cm=34.0, upright=True))
+    first = hunter.make_safe("forward", close)
+    assert first.startswith("turn_")
+    for advice in ("turn_left", "turn_right", "forward", "turn_left", "turn_right"):
+        assert hunter.make_safe(advice, close) == first
+    clear = Look(frame, None, SensorReading(distance_cm=120.0, upright=True))
+    assert hunter.make_safe("forward", clear) == "forward"
+    assert hunter.detour is None
+
+
+def test_stays_inside_the_arena(tmp_path):
+    """In an open room the real dog walked out of the arena to the curtains."""
+    hunter, _ = recording_hunter(tmp_path)
+    open_floor = Look(np.full((240, 320, 3), 180, np.uint8), None,
+                      SensorReading(distance_cm=200.0, upright=True))
+    assert hunter.make_safe("forward", open_floor) == "forward"
+    hunter.map.x, hunter.map.y, hunter.map.heading = 195.0, 80.0, 0.0    # At the right edge.
+    assert hunter.make_safe("forward", open_floor) == "turn_left"      # Back to the centre.
+
+
+def test_only_the_first_move_of_a_vlm_plan_is_used(tmp_path):
+    hunter = make_hunter(SimulatedDog(), tmp_path,
+                         FixedNavigator("turn_left", "forward", "turn_right"), Mode.HYBRID)
+    hunter.map.y = 150.0                                  # Past the start zone.
+    hunter.empty_looks = 2                                # The next empty look asks the VLM.
+    look = Look(np.full((240, 320, 3), 180, np.uint8), None,
+                SensorReading(distance_cm=150.0, upright=True))
+    assert hunter.choose(look) == "turn_left"
+    assert hunter.vlm_plan == []
+
+
+def test_heads_for_the_place_behind_the_obstacle_first(tmp_path):
+    hunter, _ = recording_hunter(tmp_path)
+    frame = np.full((240, 320, 3), 180, np.uint8)
+    hunter.sense = lambda: SensorReading(distance_cm=50.0, upright=True)
+    hunter.camera = type("C", (), {"fresh_frame": lambda self, s=0: frame})()
+    look = hunter.look()
+    assert hunter.behind_box == pytest.approx(hunter.map.point(0.0, 90.0))
+    assert hunter.choose(look) in ("turn_left", "turn_right")    # Round the box, not into it.
+
+
+def test_automatic_stop_in_front(tmp_path):
+    from hunter import TooClose
+    hunter, _ = recording_hunter(tmp_path)
+    frame = np.full((240, 320, 3), 180, np.uint8)
+    with pytest.raises(TooClose, match="4 cm"):
+        hunter.check_front(Look(frame, None, SensorReading(distance_cm=4.0, upright=True)))
+    hunter.check_front(Look(frame, None, SensorReading(distance_cm=8.0, upright=True)))
+    hunter.check_front(Look(frame, object(), SensorReading(distance_cm=4.0, upright=True)))
+
+
+def test_series_goes_on_after_an_automatic_stop():
+    import hunt
+    assert hunt.TooClose.__mro__[1] is hunt.HuntAborted

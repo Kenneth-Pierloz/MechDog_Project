@@ -29,9 +29,17 @@ STUCK_DISTANCE_CM = 3.0
 MAX_TURN_PARTS = 6
 STEP_MARGIN_CM = 25         # A step stops this far from an echo: the dog walks on a bit.
 TURN_ROOM_CM = 40           # A forward arc swings the head sideways: room it needs.
+DETOUR_CLEAR_CM = 80        # Echo this far: the obstacle is passed.
+OBSTACLE_AHEAD_CM = 100     # An echo this close at the start: the obstacle.
+BEHIND_BOX_CM = 40          # The block lies about this far behind the front of the box.
+BEHIND_REACHED_CM = 35
+BEHIND_MAX_LOOKS = 25
 SIDE_ROOM_CM = 30           # The same beside the beam: see room_to_turn().
 TURN_SIDE_DEG = 35          # Boxes this far to the turning side count for that room.
 BACK_ROOM_CM = 35           # Room behind for a backward arc, by the map.
+TOO_CLOSE_CM = 5.0          # Automatic emergency stop: an echo this close in front.
+PASS_HALF_WIDTH_CM = 10.0   # Towards the block: half the body (5 cm) + 5 cm to a box beside.
+PASS_MEMORY_LOOKS = 20      # Towards the block, box points this old still count; see approach().
 DOG_HALF_WIDTH_CM = 8       # Half the body (10 cm wide, sonar and camera in the middle) + 3 cm.
 SILENT_BOX_CM = 45          # Without an echo: no box this close anywhere in view.
 SHORT_ARC_S = 0.8           # Without room on either side: small arcs only.
@@ -54,6 +62,10 @@ class Mode(StrEnum):
 
 class HuntAborted(Exception):
     """The hunt cannot continue safely."""
+
+
+class TooClose(HuntAborted):
+    """The automatic emergency stop: the sonar measured an obstacle too close."""
 
 
 class EmergencyStopped(HuntAborted):
@@ -103,6 +115,10 @@ class Hunter:
         self.last_move: str | None = None
         self.last_moved_s = 0.0           # How long the last command really walked.
         self.last_backward = False        # Nothing guards the back: never twice in a row.
+        self.tilt_warned = False
+        self.behind_box: tuple[float, float] | None = None   # See choose().
+        self.behind_looks = 0
+        self.detour = None                # Side to pass an obstacle on; see make_safe().
         self.floor = None                 # Colour of the floor; see floor_clear().
         self.last_look: Look | None = None
 
@@ -116,6 +132,7 @@ class Hunter:
                 self.log.event("Tijd op")
                 return False
             look = self.look()
+            self.check_front(look)
             move = self.choose(look)
             if move is None:
                 self.command(RobotAction(action="signal_found"))
@@ -129,9 +146,16 @@ class Hunter:
     def look(self) -> Look:
         """The dog stands still here: every earlier command has finished."""
         sensors = self.sense()
-        if sensors.upright is False:
-            raise HuntAborted("De hond is omgevallen")
+        if sensors.upright is False and not self.tilt_warned:
+            # On 18-12 the IMU said "not upright" in 4 of 5 readings while the dog stood
+            # still, so it cannot end a hunt: it is logged, and a person watches.
+            self.log.event("Let op: de IMU meldt dat de hond niet rechtop staat")
+            self.tilt_warned = True
         frame = self.camera.fresh_frame(SETTLE_SECONDS)
+        ahead = sensors.distance_cm
+        if self.last_move is None and ahead is not None and ahead < OBSTACLE_AHEAD_CM:
+            # The assignment: the block lies behind the obstacle in front of the start.
+            self.behind_box = self.map.point(0.0, ahead + BEHIND_BOX_CM)
         if self.floor is None and (sensors.distance_cm or 0) > FLOOR_SURE_CM:
             self.floor = floor_colour(frame)    # A valid echo far away: floor in front.
         detection = find_target(frame, self.calibration)
@@ -145,6 +169,14 @@ class Hunter:
         self.log.look(annotate(frame, detection, boxes), detection, sensors)
         floor_free = sensors.distance_cm is None and self.sees_free_floor(frame, boxes)
         return Look(frame, detection, sensors, boxes, floor_free)
+
+    def check_front(self, look: Look) -> None:
+        """The automatic emergency stop. Only the sonar measures, and only in front:
+        beside and behind it the dog has no sensor (see approach() for the sides).
+        The block itself may come this close: it is no obstacle."""
+        distance = look.sensors.distance_cm
+        if look.detection is None and distance is not None and distance <= TOO_CLOSE_CM:
+            raise TooClose(f"Noodstop: te dicht bij obstakel ({distance:.0f} cm voor de hond)")
 
     def sees_free_floor(self, frame: np.ndarray, boxes: dict[float, float]) -> bool:
         """Only floor up close, like at the start, and no box near anywhere in view."""
@@ -166,12 +198,25 @@ class Hunter:
         if move := self.turn_back():
             return move
         self.empty_looks += 1
+        if self.behind_box is not None and self.mode is not Mode.VLM:
+            # First straight round the obstacle to the place behind it, where the block
+            # should lie: wandering by the map and the VLM took minutes on the real dog.
+            self.behind_looks += 1
+            near = math.dist(self.behind_box, (self.map.x, self.map.y)) < BEHIND_REACHED_CM
+            if near or self.behind_looks > BEHIND_MAX_LOOKS:
+                self.behind_box = None        # There and not found: search the rest.
+                self.behind_looks = -1        # Only once.
+            else:
+                return self.map.move_to_xy(self.behind_box)
         # In the start zone the way forward is known: around the obstacle. The VLM's
         # tours there cost time; past it, the VLM helps to look around.
         if (self.mode is Mode.HYBRID and not self.vlm_plan and not self.map.in_start_zone()
                 and self.empty_looks % VLM_EVERY_EMPTY_LOOKS == 0):
             decision = self.ask_vlm(look)
-            self.vlm_plan = list(decision.moves) if decision else []
+            # Only the first move: longer plans of the VLM led the real dog astray, and
+            # after one move it looks again anyway (8/20 found with whole plans in the
+            # simulation, 16/20 without VLM).
+            self.vlm_plan = list(decision.moves[:1]) if decision else []
         if self.vlm_plan:
             return self.vlm_plan.pop(0)
         return self.map.move_to_unseen()
@@ -187,6 +232,13 @@ class Hunter:
         # What the camera sees now is more reliable than the map, which drifts.
         box_between = any(box < distance - SIGHT_MARGIN_CM for box_angle, box in look.boxes.items()
                           if abs(box_angle - angle) <= SIGHT_LINE_DEG)
+        # Beside the way to the block, a box is out of view: the camera sees only 15
+        # degrees to each side. The real dog brushed past one, so here older box points
+        # count too, with 5 cm room beside the body.
+        beside = self.map.free_ahead(PASS_HALF_WIDTH_CM, max_age=PASS_MEMORY_LOOKS)
+        if detection.centered and beside < distance - SIGHT_MARGIN_CM:
+            self.log.event(f"Doos naast de weg naar het blokje ({beside:.0f} cm): eromheen")
+            return self.map.move_to_point(angle, distance)
         if near or not box_between:
             if not detection.centered:
                 return "turn_right" if detection.offset > 0 else "turn_left"
@@ -225,15 +277,34 @@ class Hunter:
             return "backward"
         if self.escape:
             move = self.escape.pop(0)
-        if (move in ("turn_left", "turn_right") and look.detection is None
-                and self.target_at is None
+        searching = look.detection is None and self.target_at is None
+        distance = look.sensors.distance_cm
+        if self.detour and (look.floor_free or (distance or 0) >= DETOUR_CLEAR_CM):
+            self.detour = None                   # A clear view: the obstacle is passed.
+        if self.detour and searching:
+            # Keep turning to one side until the way is clear. Choosing a side anew
+            # each look made the dog sway left and right in front of the same box.
+            move = f"turn_{self.detour}"
+            self.vlm_plan = []
+        if (move in ("turn_left", "turn_right") and searching
                 and not self.map.keeps_forward(move, self.turn_angle(move))):
             move = "turn_right" if move == "turn_left" else "turn_left"   # Not back.
-        if move == "forward" and (look.blocked or
-                                  self.free_ahead(look) < STEP_MARGIN_CM + MIN_STEP_CM):
+            if self.detour:
+                self.detour = move.removeprefix("turn_")   # Then pass on the other side.
+        # Searching, the dog stays far enough from a box to turn forward in front of it;
+        # only the block itself is worth coming closer for.
+        needed = TURN_ROOM_CM + MIN_STEP_CM if searching else STEP_MARGIN_CM + MIN_STEP_CM
+        if move == "forward" and (look.blocked or self.free_ahead(look) < needed):
             self.vlm_plan = []
             self.empty_looks = 1     # Advice that ran into a wall: let the map lead a while.
-            return f"turn_{self.map.free_side()}"
+            self.detour = self.detour or self.map.free_side()
+            return f"turn_{self.detour}"
+        if (move == "forward" and searching
+                and not self.map.stays_inside(FORWARD_STEP_CM)):
+            self.vlm_plan = []
+            self.detour = self.detour or self.map.side_to_centre()
+            self.log.event("Rand van de arena: terug naar binnen")
+            return f"turn_{self.detour}"
         if move == "forward" and look.silent:
             # Only the camera vouches for the floor: a short step, which the dog's
             # reflex lets go on without an echo (a real echo still stops it).

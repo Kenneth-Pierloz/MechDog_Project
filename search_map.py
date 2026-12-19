@@ -22,6 +22,7 @@ SWING_CM = 6.0               # How far the head swings out in one forward arc.
 RECENT_LOOKS = 6             # Older echoes drift away with the dead reckoning.
 FORWARD_DEG = 90.0           # The start heading: into the arena, where the block lies.
 MAX_FROM_FORWARD_DEG = 100.0 # Until past the start zone, never turn further back than this.
+FENCE_SLACK_CM = 10.0        # The position drifts: allow this much past the edge.
 START_ZONE_CM = 70.0         # From the start edge: seen from the start, the block is not here.
 CLOSE_COST = 6.0             # Extra cost of a cell right next to an obstacle or the edge.
 TURN_COST_PER_DEG = 0.06
@@ -112,6 +113,13 @@ class SearchMap:
         goal = np.unravel_index(int(np.argmax(score)), score.shape)
         return self._first_move((int(goal[0]), int(goal[1])), previous)
 
+    def move_to_xy(self, point: tuple[float, float]) -> str:
+        """First move towards a point of the arena, around known obstacles."""
+        row, column = self._cell(*point)
+        goal = (min(max(row, 0), self.size - 1), min(max(column, 0), self.size - 1))
+        _, previous = self._travel_costs(goal)
+        return self._first_move(goal, previous)
+
     def move_to_point(self, angle: float, distance_cm: float) -> str:
         """First move towards a point seen from here, around known obstacles."""
         row, column = self._cell(*self.point(angle, distance_cm))
@@ -155,6 +163,16 @@ class SearchMap:
         heading = self.heading if heading is None else heading
         return abs((heading - FORWARD_DEG + 180) % 360 - 180)
 
+    def stays_inside(self, distance_cm: float) -> bool:
+        """Would a step of this length keep the dog in the arena? The room around it
+        is not part of the search: the dog walked out to curtains and chairs."""
+        x, y = self.point(0.0, distance_cm)
+        return all(-FENCE_SLACK_CM <= value <= ARENA_CM + FENCE_SLACK_CM for value in (x, y))
+
+    def side_to_centre(self) -> str:
+        centre = (ARENA_CM / 2, ARENA_CM / 2)
+        return "left" if self.angle_to_point(centre) > 0 else "right"
+
     def in_start_zone(self) -> bool:
         return self.y <= START_ZONE_CM
 
@@ -167,7 +185,8 @@ class SearchMap:
         return (self.off_forward(new) <= MAX_FROM_FORWARD_DEG
                 or self.off_forward(new) < self.off_forward())
 
-    def free_ahead(self, half_width_cm: float, side: str | None = None) -> float:
+    def free_ahead(self, half_width_cm: float, side: str | None = None,
+                   max_age: int = RECENT_LOOKS) -> float:
         """Distance the dog can walk straight on, with its own width: the nearest echo or
         box point in the strip in front of it. The sonar only sees a narrow beam in the
         middle, and the camera only 15 degrees to each side, so a box corner beside the
@@ -175,7 +194,7 @@ class SearchMap:
         head that swings out in a forward arc, by SWING_CM."""
         nearest = math.inf
         for seen, point in self.hits:
-            if seen <= self.looks - RECENT_LOOKS:
+            if seen <= self.looks - max_age:
                 continue
             distance = math.dist(point, (self.x, self.y))
             angle = math.radians(self.angle_to_point(point))

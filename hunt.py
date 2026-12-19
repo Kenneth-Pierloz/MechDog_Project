@@ -16,7 +16,7 @@ from pika.exceptions import AMQPError
 
 from calibration import Calibration
 from config import MOCK_HTTP_PORT, MOCK_SPEED
-from hunter import HuntAborted, Hunter, Mode
+from hunter import HuntAborted, Hunter, Mode, TooClose
 from messaging import send_action, send_stop
 from models import RobotAction
 from report import Attempt, RunLog, new_series_folder, write_report
@@ -77,12 +77,13 @@ def run_attempt(args: argparse.Namespace, number: int, camera: Camera,
     print(f"\n=== Poging {number}/{args.runs} ({args.mode}) ===")
     log = RunLog(folder / f"poging-{number}")
     hunter = Hunter(camera, send_action, navigator, args.mode, log, Calibration.load())
-    claimed, problem, interrupted = False, "", False
+    claimed, problem, interrupted, go_on = False, "", False, True
     try:
         claimed = hunter.run()
     except (HuntAborted, AMQPError, OSError) as error:
         problem = str(error) or type(error).__name__
         stop_dog()
+        go_on = isinstance(error, TooClose)     # The dog works: the series goes on.
     except KeyboardInterrupt:
         # Ctrl+C or a person ending a bad attempt: it counts, as a failure.
         stop_dog()
@@ -94,7 +95,7 @@ def run_attempt(args: argparse.Namespace, number: int, camera: Camera,
     attempt = Attempt(number, claimed, confirmed, seconds, log, "; ".join(
         part for part in (problem, "onderbroken" if interrupted else "", note) if part))
     print(f"--> {attempt.verdict} na {seconds:.0f} s ({attempt.note})")
-    return attempt, not problem
+    return attempt, go_on
 
 
 def run_series(args: argparse.Namespace, folder: Path, attempts: list[Attempt]) -> None:

@@ -96,6 +96,8 @@ def write_report(folder: Path, mode: str, attempts: list[Attempt], environment: 
         f"- **Slaagpercentage: {successes}/{len(attempts)} = {successes / len(attempts):.0%}**",
         f"- Gemiddelde duur: {np.mean([a.seconds for a in attempts]):.0f} s per poging",
         f"- Pogingen met een botsing: {sum('botsing' in a.note for a in attempts)}",
+        f"- Pogingen met een automatische noodstop (te dicht bij obstakel): "
+        f"{sum('Noodstop' in a.note for a in attempts)}",
     ]
     if calls:
         valid = sum(call.decision is not None for call in calls)

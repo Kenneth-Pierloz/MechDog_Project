@@ -16,7 +16,7 @@ LOAD_TIMEOUT_SECONDS = 600.0    # A local model may have to be read from disk fi
 
 SYSTEM_PROMPT = """You are the navigator of a small robot dog that searches an arena of 2 x 2 m
 for ONE SMALL BLUE BLOCK (about 5 cm). Large brightly coloured boxes are obstacles and the block
-may be hidden behind one. The image comes from a camera 12 cm above the floor.
+may be hidden behind one. The image comes from a camera 10 cm above the floor.
 
 Choose the next moves, executed in order. The dog looks again after every move.
 - forward: walk about 20 cm straight ahead
